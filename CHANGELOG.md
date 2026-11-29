@@ -1,6 +1,28 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 2811.26.2 — 28/11/2026
+- **Sửa lag sau bản tối ưu trước** (hoàn tác hai thay đổi đổi nhịp lập lịch mà tác giả gốc chưa từng dùng, nghi là nguyên nhân):
+  - Giao diện lại `request_repaint()` mỗi khung như bản gốc (vẽ theo nhịp quét màn hình). Bản trước chuyển sang vẽ theo sự kiện camera + nhịp 33 ms làm giao diện chỉ ~30 fps, cảm giác trễ.
+  - Chuyển YUV→RGB chạy ngay trên luồng của callback, không tạo luồng mới mỗi khung (2 luồng có thể rơi vào nhân nhỏ và tranh CPU với giao diện). Giữ duyệt theo ô 32x32 và thống kê lấy mẫu thưa.
+  - Giữ: giới hạn tần suất zoom, độ trễ chế độ đêm tự động, huỷ khoá AF + trả vùng đo sáng sau 4 giây.
+  - Thêm "Hiện thông số hiệu năng" (Cài đặt): cam fps, ms chuyển ảnh, UI fps, ms vẽ mỗi khung — để lần sau tìm nút thắt bằng số liệu thay vì đoán.
+- **AI khử nhiễu / khử nhòe NAFNet chạy trên máy** (Cài đặt → AI; `src/nafnet.rs`, suy luận ONNX bằng `tract`, thuần Rust):
+  - Mô hình là tệp ngoài trong `models/` cạnh `config.txt` (`nafnet_denoise.onnx`, `nafnet_deblur.onnx`), xuất bằng `tools/export_nafnet_onnx.py` từ trọng số NAFNet chính thức (SIDD-width32, GoPro-width32).
+  - Ảnh thu nhỏ (≤1024/1536/2048 px cạnh dài), chạy theo ô 256x256 chồng 16 px trộn mép, rồi chuyển phần dư về ảnh gốc để giữ chi tiết độ phân giải đầy đủ. Chạy sau khi chụp trong luồng lưu, có báo tiến độ; thiếu mô hình/lỗi → lưu ảnh chưa xử lý.
+  - Áp dụng cho ảnh thường, HDR và gộp loạt (ảnh Live động chưa áp dụng).
+- Gỡ đường gửi ảnh lên server khử nhiễu/làm nét (`pden`, `psharp`, `send`, `server::photo_process`). Ổn định video qua server giữ nguyên.
+- Thêm phụ thuộc `tract-onnx` 0.21 (lần build đầu sẽ lâu hơn, APK nặng thêm vài MB).
+
+## 2811.26 — 28/11/2026
+- Thêm "Gộp loạt (giảm nhiễu)" (Cài đặt: Tắt / Tự động khi cảnh tối / Bật) — bước đầu của xử lý ảnh kiểu HDR+, thuật toán tự viết (`src/burst.rs`):
+  - Chụp loạt 5 ảnh liên tiếp, khoá phơi sáng và cân bằng trắng để các khung giống nhau.
+  - Chọn khung nét nhất làm khung gốc; căn chỉnh các khung còn lại theo khối 16x16 trên kim tự tháp 4 mức (có điểm ảnh con ở mức mịn nhất), tối đa lệch ~45 điểm ảnh.
+  - Gộp có trọng số: điểm lệch quá mức nhiễu ước lượng (vật chuyển động, căn sai) bị loại thay vì tạo bóng ma.
+  - Lỗi bất kỳ → tự lưu ảnh ở giữa loạt. Chưa có tone mapping HDR+ và chưa có mô hình AI (NAFNet) — các bước sau.
+- Callback JPEG lấy lần lượt từng ảnh đang chờ (`acquireNextImage`) thay vì `acquireLatestImage`: trước đây ảnh về dồn có thể bị bỏ (ảnh hưởng cả chụp HDR 3 ảnh).
+- Sửa số phiên bản: bản trước đặt `26.11.27-1` sai quy ước `bump.sh` (lần đầu trong ngày không có hậu tố).
+
 ## 2711.26.1 — 27/11/2026
 - Sửa giật/lag xem trước và vòng tự động lấy nét/phơi sáng/cân bằng trắng bị trễ:
   - Chuyển YUV→RGB: duyệt theo ô 32x32 (trước đây khi xoay 90° đọc nguồn theo cột, trượt cache liên tục), chạy 2 luồng (trước đây `nth = 1` dù chú thích nói song song), thống kê độ sáng chuyển sang lấy mẫu thưa 1/16 trên mặt phẳng Y thay vì kiểm tra từng điểm ảnh. Callback giữ ImageReader ngắn hơn nên camera không bị giảm tốc.

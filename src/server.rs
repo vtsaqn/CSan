@@ -342,13 +342,6 @@ pub fn run_job(
     res
 }
 
-/// PhotoClient: khử nhiễu + làm nét ảnh JPEG qua server.
-pub fn photo_process(cfg: &Cfg, jpg: &[u8], prog: &mut dyn FnMut(&str, i32)) -> Res<Vec<u8>> {
-    let dn = cfg.int("pden", 40).clamp(0, 100);
-    let sh = cfg.int("psharp", 25).clamp(0, 100);
-    run_job(cfg, "photo", &format!("denoise={}&sharpen={}", dn, sh), jpg, "image/jpeg", "Khử nhiễu ảnh", prog)
-}
-
 /// StabClient: ổn định video qua server (chưa nối vào UI vì chưa có quay video).
 #[allow(dead_code)]
 pub fn stab_process(cfg: &Cfg, video: &[u8], fps: f32, prog: &mut dyn FnMut(&str, i32)) -> Res<Vec<u8>> {

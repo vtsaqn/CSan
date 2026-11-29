@@ -110,6 +110,7 @@ extern "C" {
     fn AImageReader_getWindow(r: *mut AImageReader, out: *mut *mut ANativeWindow) -> c_int;
     fn AImageReader_setImageListener(r: *mut AImageReader, l: *mut ImgListener) -> c_int;
     fn AImageReader_acquireLatestImage(r: *mut AImageReader, out: *mut *mut AImage) -> c_int;
+    fn AImageReader_acquireNextImage(r: *mut AImageReader, out: *mut *mut AImage) -> c_int;
     fn AImage_delete(i: *mut AImage);
     fn AImage_getTimestamp(i: *const AImage, out: *mut i64) -> c_int;
     fn AImage_getPlaneData(i: *const AImage, idx: c_int, data: *mut *mut u8, len: *mut c_int) -> c_int;
@@ -225,8 +226,8 @@ pub struct Shared {
     pub lost: AtomicBool,
     pub closing: AtomicBool,
     /// thống kê cảnh (từ khung xem trước): độ sáng TB 0..255, tỉ lệ tối/sáng theo ‰
-    /// ngữ cảnh egui: luồng camera gọi request_repaint khi có khung xem trước mới (UI khỏi phải vẽ liên tục)
-    pub repaint: Mutex<Option<eframe::egui::Context>>,
+    /// thời gian chuyển một khung xem trước YUV→RGB (µs, trung bình trượt) — hiện ở bảng hiệu năng
+    pub conv_us: AtomicU32,
     pub luma: AtomicU32,
     pub dark_pm: AtomicU32,
     pub bright_pm: AtomicU32,
@@ -325,6 +326,7 @@ fn map_ok(m: &PMap, len: usize) -> bool {
 /// Chia thành vài dải hàng chạy song song để không giữ ImageReader lâu (giữ lâu làm camera giảm tốc,
 /// nên lấy nét/phơi sáng/cân bằng trắng tự động bị trễ).
 unsafe fn convert(sh: &Shared, img: *mut AImage) {
+    let t0 = Instant::now();
     let (y, ys, _) = match plane(img, 0) {
         Some(v) => v,
         None => return,
@@ -359,16 +361,14 @@ unsafe fn convert(sh: &Shared, img: *mut AImage) {
     let mirror = sh.mirror;
     let (cxi, cyi) = (cx as isize, cy as isize);
     let mut out: Vec<Color32> = vec![Color32::BLACK; dw * dh];
-    // 2 dải hàng chạy song song: giữ ImageReader ngắn hơn → camera không bị giảm tốc, vòng AF/AE/AWB không trễ.
-    let nth = if dh >= 480 { 2usize } else { 1usize };
-    let rows_per = (dh + nth - 1) / nth;
+    // Chạy ngay trên luồng của callback: tạo luồng mới mỗi khung làm tăng độ trễ (có thể rơi vào nhân nhỏ) và tranh CPU với giao diện.
     // Duyệt theo ô TILE x TILE: khi xoay 90/270 độ, đọc nguồn theo cột rất tốn cache nếu duyệt từng hàng đích;
     // theo ô thì mỗi dòng cache của nguồn được dùng hết trước khi bị đẩy ra.
     const TILE: usize = 32;
-    std::thread::scope(|sc| {
-        for (bi, chunk) in out.chunks_mut(rows_per * dw).enumerate() {
-            let y0 = bi * rows_per;
-            sc.spawn(move || {
+    {
+        let y0 = 0usize;
+        let chunk: &mut [Color32] = &mut out[..];
+        {
                 let nrows = chunk.len() / dw;
                 let mut by = 0usize;
                 while by < nrows {
@@ -400,9 +400,8 @@ unsafe fn convert(sh: &Shared, img: *mut AImage) {
                     }
                     by = by_end;
                 }
-            });
         }
-    });
+    }
     // Thống kê cảnh (độ sáng TB, tỉ lệ tối/sáng) không phụ thuộc phép xoay/lật → lấy mẫu thưa 1/16 trực tiếp trên mặt phẳng Y.
     let (mut sum, mut dark, mut bright, mut n) = (0u64, 0u32, 0u32, 0u64);
     let mut sy = cy;
@@ -431,11 +430,9 @@ unsafe fn convert(sh: &Shared, img: *mut AImage) {
         _old = Some(std::mem::replace(&mut *f, newf));
         sh.seq.fetch_add(1, Ordering::SeqCst);
     }
-    if let Ok(g) = sh.repaint.lock() {
-        if let Some(c) = g.as_ref() {
-            c.request_repaint();
-        }
-    }
+    let us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    let old = sh.conv_us.load(Ordering::Relaxed);
+    sh.conv_us.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Ordering::Relaxed);
 }
 
 /// Dữ liệu dùng chung cho luồng livestream (callback của ImageReader stream).
@@ -533,16 +530,19 @@ unsafe extern "C" fn on_jpeg(ctx: *mut c_void, reader: *mut AImageReader) {
     if sh.closing.load(Ordering::SeqCst) {
         return;
     }
-    let mut img: *mut AImage = null_mut();
-    if AImageReader_acquireLatestImage(reader, &mut img) != 0 || img.is_null() {
-        return;
-    }
-    if let Some((data, _, _)) = plane(img, 0) {
-        if let Ok(mut v) = sh.shots.lock() {
-            v.push(data.to_vec());
+    // Lấy lần lượt mọi ảnh đang chờ: chụp loạt có thể về dồn, acquireLatestImage sẽ bỏ các ảnh cũ.
+    loop {
+        let mut img: *mut AImage = null_mut();
+        if AImageReader_acquireNextImage(reader, &mut img) != 0 || img.is_null() {
+            break;
         }
+        if let Some((data, _, _)) = plane(img, 0) {
+            if let Ok(mut v) = sh.shots.lock() {
+                v.push(data.to_vec());
+            }
+        }
+        AImage_delete(img);
     }
-    AImage_delete(img);
 }
 
 // ---------- thông tin / điều khiển ----------
@@ -922,7 +922,7 @@ impl Camera {
                 closing: AtomicBool::new(false),
                 metas: Mutex::new(Vec::new()),
                 torch_shot: AtomicBool::new(false),
-                repaint: Mutex::new(None),
+                conv_us: AtomicU32::new(0),
                 luma: AtomicU32::new(128),
                 dark_pm: AtomicU32::new(0),
                 bright_pm: AtomicU32::new(0),
@@ -1321,6 +1321,53 @@ impl Camera {
             ACaptureRequest_free(req);
             if st != 0 {
                 return Err(format!("Chụp lỗi (mã {})", st));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn burst_ok(&self) -> bool {
+        !self.video && !self.tgt_j.is_null() && !self.sess.is_null()
+    }
+
+    /// Chụp loạt `n` ảnh JPEG liên tiếp, khoá phơi sáng và cân bằng trắng để các khung giống nhau (gộp bằng burst::fuse).
+    pub fn shoot_burst(&self, n: usize) -> Result<(), String> {
+        if !self.burst_ok() {
+            return Err("Không chụp loạt được".into());
+        }
+        let n = n.clamp(2, 8);
+        unsafe {
+            let mut reqs: Vec<*mut ACaptureRequest> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let r = match self.make_req(TEMPLATE_STILL, true) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        for q in reqs.iter() {
+                            ACaptureRequest_free(*q);
+                        }
+                        return Err(e);
+                    }
+                };
+                ACaptureRequest_addTarget(r, self.tgt_j);
+                ACaptureRequest_setEntry_u8(r, T_JPEG_QUALITY, 1, &self.jpeg_q);
+                let o: i32 = self.info.sensor_ori;
+                ACaptureRequest_setEntry_i32(r, T_JPEG_ORIENTATION, 1, &o);
+                let one: u8 = 1;
+                ACaptureRequest_setEntry_u8(r, T_AE_LOCK, 1, &one);
+                ACaptureRequest_setEntry_u8(r, T_AWB_LOCK, 1, &one);
+                reqs.push(r);
+            }
+            self.sh.torch_shot.store(self.ctl.torch && self.info.has_flash, Ordering::SeqCst);
+            if let Ok(mut v) = self.sh.metas.lock() {
+                v.clear();
+            }
+            let mut cb = self.capture_cb();
+            let st = ACameraCaptureSession_capture(self.sess, &mut cb as *mut CaptureCb as *mut c_void, reqs.len() as i32, reqs.as_mut_ptr(), null_mut());
+            for r in reqs.iter() {
+                ACaptureRequest_free(*r);
+            }
+            if st != 0 {
+                return Err(format!("Chụp loạt lỗi (mã {})", st));
             }
             Ok(())
         }

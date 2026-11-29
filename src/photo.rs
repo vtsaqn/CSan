@@ -1,7 +1,7 @@
-//! Lưu ảnh: JPEG / PNG / WebP / HEIC, tuỳ chọn gửi server khử nhiễu, ghép HDR, ảnh động (Live).
+//! Lưu ảnh: JPEG / PNG / WebP / HEIC, AI khử nhiễu/nhòe chạy trên máy, ghép HDR, ảnh động (Live).
 use crate::cfg::Cfg;
 use crate::exif::{self, Meta};
-use crate::{hdr, heic, motion, server};
+use crate::{burst, hdr, heic, motion, nafnet, server};
 use image::{ImageFormat, RgbImage};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -57,8 +57,30 @@ fn heic_small(img: &RgbImage, q: i32) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
+/// AI khử nhiễu / nhòe NAFNet chạy trên máy (Cài đặt → AI). Thiếu mô hình hoặc lỗi → giữ nguyên ảnh.
+fn ai_enhance(cfg: &Cfg, img: RgbImage, prog: &mut dyn FnMut(&str, i32)) -> RgbImage {
+    let mode = cfg.int("ai", 0) as i32;
+    if mode <= 0 {
+        return img;
+    }
+    let dir = cfg.path.parent().map(|p| p.join("models")).unwrap_or_else(|| PathBuf::from("models"));
+    let max_side = match cfg.int("ai_res", 0) {
+        1 => 1536,
+        2 => 2048,
+        _ => 1024,
+    };
+    match nafnet::enhance(&img, &dir, mode, max_side, prog) {
+        Ok(o) => o,
+        Err(e) => {
+            prog(&format!("AI lỗi, lưu ảnh chưa xử lý: {}", e), -1);
+            img
+        }
+    }
+}
+
 /// ifmt: 0 = JPEG, 1 = PNG, 2 = WebP (không mất dữ liệu), 3 = HEIC
 fn write_rgb(cfg: &Cfg, dir: &Path, img: RgbImage, rot: i32, meta: &Meta, prog: &mut dyn FnMut(&str, i32)) -> Result<PathBuf, String> {
+    let img = ai_enhance(cfg, img, prog);
     let img = rotate(img, rot);
     let q = cfg.int("iq", 95).clamp(50, 100) as u8;
     let mut fmt = cfg.int("ifmt", 0);
@@ -90,21 +112,10 @@ fn write_rgb(cfg: &Cfg, dir: &Path, img: RgbImage, rot: i32, meta: &Meta, prog: 
     Ok(p)
 }
 
-fn maybe_server(cfg: &Cfg, jpeg: Vec<u8>, prog: &mut dyn FnMut(&str, i32)) -> Vec<u8> {
-    if cfg.boolean("send", false) && !cfg.str("stabsrv_url", "").trim().is_empty() {
-        match server::photo_process(cfg, &jpeg, prog) {
-            Ok(b) => return b,
-            Err(e) => prog(&format!("Server lỗi, dùng ảnh gốc: {}", e), -1),
-        }
-    }
-    jpeg
-}
-
 /// Lưu 1 ảnh JPEG từ camera. Trả về đường dẫn tệp.
 pub fn save_jpeg(cfg: &Cfg, dir: &Path, jpeg: Vec<u8>, rot: i32, meta: &Meta, prog: &mut dyn FnMut(&str, i32)) -> Result<PathBuf, String> {
     let orient = exif::orient_for(&jpeg, rot);
-    let jpeg = maybe_server(cfg, jpeg, prog);
-    if cfg.int("ifmt", 0) == 0 {
+    if cfg.int("ifmt", 0) == 0 && cfg.int("ai", 0) <= 0 {
         let _ = std::fs::create_dir_all(dir);
         let p = dir.join(format!("IMG_{}.jpg", stamp()));
         let out = if cfg.boolean("exif", true) { exif::set_jpeg(&jpeg, &exif::app1(meta, orient)) } else { jpeg };
@@ -122,7 +133,8 @@ pub fn save_hdr(cfg: &Cfg, dir: &Path, jpegs: Vec<Vec<u8>>, rot: i32, meta: &Met
     }
     prog("HDR: đang ghép ảnh…", -1);
     let orient = exif::orient_for(&jpegs[1], rot);
-    match hdr::fuse(&jpegs[0], &jpegs[1], &jpegs[2]).and_then(|img| write_rgb(cfg, dir, img, exif::rot_of(orient), meta, &mut |_m: &str, _p: i32| {})) {
+    let res = hdr::fuse(&jpegs[0], &jpegs[1], &jpegs[2]).and_then(|img| write_rgb(cfg, dir, img, exif::rot_of(orient), meta, prog));
+    match res {
         Ok(p) => Ok(p),
         Err(e) => {
             prog(&format!("HDR lỗi ({}) → lưu ảnh vừa sáng", e), -1);
@@ -131,10 +143,28 @@ pub fn save_hdr(cfg: &Cfg, dir: &Path, jpegs: Vec<Vec<u8>>, rot: i32, meta: &Met
     }
 }
 
+/// Gộp loạt ảnh cùng phơi sáng (giảm nhiễu, chống rung nhẹ) rồi lưu; lỗi thì lưu ảnh ở giữa loạt.
+pub fn save_burst(cfg: &Cfg, dir: &Path, jpegs: Vec<Vec<u8>>, rot: i32, meta: &Meta, prog: &mut dyn FnMut(&str, i32)) -> Result<PathBuf, String> {
+    if jpegs.len() < 2 {
+        return Err("Thiếu ảnh để gộp".to_string());
+    }
+    prog("Đang gộp loạt ảnh…", -1);
+    let mid = jpegs.len() / 2;
+    let orient = exif::orient_for(&jpegs[mid], rot);
+    let res = burst::fuse(&jpegs).and_then(|img| write_rgb(cfg, dir, img, exif::rot_of(orient), meta, prog));
+    match res {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            prog(&format!("Gộp loạt lỗi ({}) → lưu ảnh thường", e), -1);
+            save_jpeg(cfg, dir, jpegs[mid].clone(), rot, meta, prog)
+        }
+    }
+}
+
 /// Live: JPEG + clip MP4 -> Motion Photo (.jpg). Lỗi ghép thì lưu ảnh thường.
 pub fn save_live(cfg: &Cfg, dir: &Path, jpeg: Vec<u8>, clip: Option<(Vec<u8>, f32, i64)>, rot: i32, meta: &Meta, prog: &mut dyn FnMut(&str, i32)) -> Result<PathBuf, String> {
     let orient = exif::orient_for(&jpeg, rot);
-    let mut jpeg = maybe_server(cfg, jpeg, prog);
+    let mut jpeg = jpeg;
     if cfg.boolean("exif", true) {
         jpeg = exif::set_jpeg(&jpeg, &exif::app1(meta, orient));
     }

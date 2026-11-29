@@ -1,6 +1,6 @@
 [package]
 name = "csan"
-version = "26.11.27-1"
+version = "26.11.28-2"
 edition = "2021"
 
 # Lưu ý: cargo-apk tự suy versionName/versionCode từ "version" (dạng YY.MM.DD, mỗi số <= 255) và
@@ -21,6 +21,8 @@ log = "0.4"
 jni = "0.21"
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# suy luận ONNX thuần Rust cho NAFNet (khử nhiễu/nhòe chạy trên máy, xem src/nafnet.rs)
+tract-onnx = "0.21"
 
 [profile.release]
 opt-level = 3
@@ -29,7 +31,7 @@ codegen-units = 4
 strip = true
 
 [package.metadata.csan]
-display_version = "2711.26.1"
+display_version = "2811.26.2"
 
 [package.metadata.android]
 package = "zanq.fun.csar"

@@ -2,6 +2,8 @@ mod cam;
 mod cfg;
 mod exif;
 mod export;
+mod burst;
+mod nafnet;
 mod hdr;
 mod heic;
 mod level;
@@ -64,12 +66,13 @@ fn setup_fonts(ctx: &egui::Context) {
 struct Set {
     url: String,
     tok: String,
-    pden: i32,
-    psharp: i32,
-    send: bool,
+    ai: i32,
+    ai_res: i32,
+    perf: bool,
     ifmt: i32,
     iq: i32,
     hdr: i32,
+    burst: i32,
     night: i32,
     eis: i32,
     grid: bool,
@@ -116,12 +119,13 @@ impl Set {
         Set {
             url: c.str("stabsrv_url", ""),
             tok: c.str("stabsrv_tok", ""),
-            pden: c.int("pden", 40) as i32,
-            psharp: c.int("psharp", 25) as i32,
-            send: c.boolean("send", false),
+            ai: c.int("ai", 0) as i32,
+            ai_res: c.int("ai_res", 0) as i32,
+            perf: c.boolean("perf", false),
             ifmt: c.int("ifmt", 0) as i32,
             iq: c.int("iq", 95) as i32,
             hdr: c.int("hdr", 0) as i32,
+            burst: c.int("burst", 0) as i32,
             night: c.int("night", 0) as i32,
             eis: c.int("eis", 0) as i32,
             grid: c.boolean("grid", false),
@@ -168,12 +172,13 @@ impl Set {
         c.set("stabsrv_url", self.url.trim().to_string());
         c.set("stabsrv_tok", self.tok.trim().to_string());
         let b = |v: bool| (if v { "1" } else { "0" }).to_string();
-        c.set("pden", self.pden.to_string());
-        c.set("psharp", self.psharp.to_string());
-        c.set("send", b(self.send));
+        c.set("ai", self.ai.to_string());
+        c.set("ai_res", self.ai_res.to_string());
+        c.set("perf", b(self.perf));
         c.set("ifmt", self.ifmt.to_string());
         c.set("iq", self.iq.to_string());
         c.set("hdr", self.hdr.to_string());
+        c.set("burst", self.burst.to_string());
         c.set("night", self.night.to_string());
         c.set("eis", self.eis.to_string());
         c.set("grid", b(self.grid));
@@ -219,6 +224,8 @@ impl Set {
 const SRATIOS: [(i32, i32); 7] = [(16, 9), (9, 16), (4, 3), (3, 4), (1, 1), (3, 2), (2, 3)];
 const SRATIO_NAMES: [&str; 7] = ["16:9", "9:16", "4:3", "3:4", "1:1", "3:2", "2:3"];
 const TIMERS: [u64; 3] = [0, 3, 10];
+/// số ảnh mỗi loạt khi gộp giảm nhiễu
+const BURST_N: usize = 5;
 const TIKD: [i64; 3] = [15, 30, 60];
 const SPD: [f32; 5] = [3.0, 2.0, 1.0, 0.5, 0.25];
 
@@ -293,6 +300,11 @@ struct App {
     status: Arc<Mutex<String>>,
     settings_open: bool,
     hdr_buf: Option<(Vec<Vec<u8>>, Instant)>,
+    burst_buf: Option<(Vec<Vec<u8>>, Instant)>,
+    perf_t: Instant,
+    perf_frames: u32,
+    perf_upd_us: u64,
+    perf_seq: u64,
     pending_shot: Option<Instant>,
     torch_off_at: Option<Instant>,
     user_torch: bool,
@@ -361,6 +373,11 @@ impl App {
             status: Arc::new(Mutex::new(String::new())),
             settings_open: false,
             hdr_buf: None,
+            burst_buf: None,
+            perf_t: Instant::now(),
+            perf_frames: 0,
+            perf_upd_us: 0,
+            perf_seq: 0,
             pending_shot: None,
             torch_off_at: None,
             user_torch: false,
@@ -420,6 +437,7 @@ impl App {
         self.open_err = None;
         self.tex = None;
         self.hdr_buf = None;
+        self.burst_buf = None;
         self.pending_shot = None;
         self.timer_end = None;
     }
@@ -489,9 +507,14 @@ impl App {
         })
     }
 
-    fn spawn_save(&self, jpegs: Vec<Vec<u8>>, is_hdr: bool) {
+    /// kind: 0 = ảnh đơn, 1 = HDR (3 ảnh), 2 = gộp loạt
+    fn spawn_save(&self, jpegs: Vec<Vec<u8>>, kind: u8) {
         let src = self.meta_src();
-        let nmeta = if is_hdr { 3 } else { 1 };
+        let nmeta = match kind {
+            1 => 3,
+            2 => jpegs.len(),
+            _ => 1,
+        };
         let jv = export::Jvm::from_app(&self.droid);
         let cfg = self.cfg.clone();
         let dir = self.dir.clone();
@@ -511,10 +534,10 @@ impl App {
                 }
             };
             let meta = src.map(|s| s.gather(nmeta)).unwrap_or_default();
-            let r = if is_hdr {
-                photo::save_hdr(&cfg, &dir, jpegs, rot, &meta, &mut prog)
-            } else {
-                photo::save_jpeg(&cfg, &dir, jpegs.into_iter().next().unwrap_or_default(), rot, &meta, &mut prog)
+            let r = match kind {
+                1 => photo::save_hdr(&cfg, &dir, jpegs, rot, &meta, &mut prog),
+                2 => photo::save_burst(&cfg, &dir, jpegs, rot, &meta, &mut prog),
+                _ => photo::save_jpeg(&cfg, &dir, jpegs.into_iter().next().unwrap_or_default(), rot, &meta, &mut prog),
             };
             match r {
                 Ok(p) => publish_and_report(jv, &p, "ảnh", &set),
@@ -685,6 +708,24 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.s.perf && self.perf_t.elapsed() >= Duration::from_secs(1) {
+            let dt = self.perf_t.elapsed().as_secs_f32().max(0.001);
+            let (cam_fps, conv_ms) = match &self.cam {
+                Some(c) => {
+                    let sq = c.sh.seq.load(std::sync::atomic::Ordering::Relaxed);
+                    let d = sq.saturating_sub(self.perf_seq);
+                    self.perf_seq = sq;
+                    (d as f32 / dt, c.sh.conv_us.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0)
+                }
+                None => (0.0, 0.0),
+            };
+            let ui_fps = self.perf_frames as f32 / dt;
+            let upd_ms = self.perf_upd_us as f32 / 1000.0 / (self.perf_frames.max(1) as f32);
+            self.set_status(&format!("cam {:.0} fps · chuyển ảnh {:.1} ms · UI {:.0} fps · vẽ {:.1} ms", cam_fps, conv_ms, ui_fps, upd_ms));
+            self.perf_t = Instant::now();
+            self.perf_frames = 0;
+            self.perf_upd_us = 0;
+        }
         // mở camera khi đủ quyền
         if self.cam.is_none() && self.open_err.is_none() && self.last_check.elapsed() > Duration::from_millis(500) {
             self.last_check = Instant::now();
@@ -785,14 +826,27 @@ impl App {
                 if let Some(v) = done {
                     self.hdr_buf = None;
                     self.set_status("HDR: đang ghép ảnh…");
-                    self.spawn_save(v, true);
+                    self.spawn_save(v, 1);
+                }
+            } else if self.burst_buf.is_some() {
+                let mut done: Option<Vec<Vec<u8>>> = None;
+                if let Some((v, _)) = self.burst_buf.as_mut() {
+                    v.push(sh);
+                    if v.len() >= BURST_N {
+                        done = Some(std::mem::take(v));
+                    }
+                }
+                if let Some(v) = done {
+                    self.burst_buf = None;
+                    self.set_status("Đang gộp loạt ảnh…");
+                    self.spawn_save(v, 2);
                 }
             } else if let Some(lp) = self.live_pend.as_mut() {
                 if lp.jpeg.is_none() {
                     lp.jpeg = Some(sh);
                 }
             } else {
-                self.spawn_save(vec![sh], false);
+                self.spawn_save(vec![sh], 0);
             }
         }
         // Live: clip về từ bộ đệm vòng
@@ -822,6 +876,20 @@ impl App {
         if self.live_pend.as_ref().map(|l| l.t.elapsed() > Duration::from_secs(15)).unwrap_or(false) {
             self.live_pend = None;
         }
+        let bexp = self.burst_buf.as_ref().map(|(_, t)| t.elapsed() > Duration::from_secs(12)).unwrap_or(false);
+        if bexp {
+            if let Some((v, _)) = self.burst_buf.take() {
+                if v.is_empty() {
+                    self.set_status("Chụp loạt: không nhận được ảnh");
+                } else if v.len() >= 2 {
+                    self.set_status("Chụp loạt: thiếu ảnh, gộp số ảnh đã có");
+                    self.spawn_save(v, 2);
+                } else {
+                    self.set_status("Chụp loạt: thiếu ảnh, lưu ảnh thường");
+                    self.spawn_save(v, 0);
+                }
+            }
+        }
         let expired = self.hdr_buf.as_ref().map(|(_, t)| t.elapsed() > Duration::from_secs(9)).unwrap_or(false);
         if expired {
             if let Some((v, _)) = self.hdr_buf.take() {
@@ -830,7 +898,7 @@ impl App {
                 } else {
                     self.set_status("HDR: thiếu ảnh, lưu ảnh thường");
                     let one = v[if v.len() > 1 { 1 } else { 0 }].clone();
-                    self.spawn_save(vec![one], false);
+                    self.spawn_save(vec![one], 0);
                 }
             }
         }
@@ -886,6 +954,21 @@ impl App {
                 Some(Ok(_)) => {
                     self.hdr_buf = Some((Vec::new(), Instant::now()));
                     self.set_status("HDR: đang chụp 3 ảnh, giữ vững máy…");
+                }
+                Some(Err(e)) => self.set_status(&e),
+                None => {}
+            }
+            return;
+        }
+        let bm = self.s.burst;
+        let burst_ok = self.cam.as_ref().map(|c| c.burst_ok()).unwrap_or(false);
+        let flash_on = has_flash && self.s.flash == 2;
+        if burst_ok && !flash_on && (bm == 2 || (bm == 1 && luma < 70)) {
+            let r = self.cam.as_ref().map(|c| c.shoot_burst(BURST_N));
+            match r {
+                Some(Ok(_)) => {
+                    self.burst_buf = Some((Vec::new(), Instant::now()));
+                    self.set_status(&format!("Đang chụp loạt {} ảnh, giữ vững máy…", BURST_N));
                 }
                 Some(Err(e)) => self.set_status(&e),
                 None => {}
@@ -1176,20 +1259,9 @@ fn combo(ui: &mut egui::Ui, label: &str, val: &mut i32, items: &[&str]) -> bool 
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Không vẽ liên tục theo tần số quét (60/120 Hz) nữa: luồng camera tự yêu cầu vẽ khi có khung mới;
-        // chỉ vẽ liên tục khi đang có hoạt ảnh; còn lại nhịp nền 33 ms để tick() vẫn chạy đều.
-        if let Some(c) = &self.cam {
-            if let Ok(mut g) = c.sh.repaint.lock() {
-                if g.is_none() {
-                    *g = Some(ctx.clone());
-                }
-            }
-        }
-        if (self.zoom_t - self.zoom_c).abs() > 0.0005 || self.focus_ring.is_some() || self.settings_open {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        }
+        let t_up = Instant::now();
+        self.perf_frames += 1;
+        ctx.request_repaint();
         self.tick();
         self.upload_frame(ctx);
 
@@ -1674,13 +1746,15 @@ impl eframe::App for App {
             reopen |= combo(ui, "Tỉ lệ", &mut self.s.ratio, &["4:3", "16:9"]);
             reopen |= combo(ui, "Độ phân giải ảnh", &mut self.s.pres, &["12 MP (tối đa)", "8 MP", "4 MP", "2 MP"]);
             s_changed |= combo(ui, "HDR", &mut self.s.hdr, &["Tắt", "Tự động", "Bật"]);
+            s_changed |= combo(ui, "Gộp loạt (giảm nhiễu)", &mut self.s.burst, &["Tắt", "Tự động (cảnh tối)", "Bật"]);
             s_changed |= combo(ui, "Chụp đêm", &mut self.s.night, &["Tắt", "Tự động", "Bật"]);
             s_changed |= combo(ui, "Flash", &mut self.s.flash, &["Tắt", "Tự động", "Bật"]);
             s_changed |= ui.checkbox(&mut self.s.grid, "Hiện lưới").changed();
             reopen |= combo(ui, "Xoay xem trước/ảnh thêm", &mut self.s.prot, &["0°", "90°", "180°", "270°"]);
-            s_changed |= ui.add(egui::Slider::new(&mut self.s.pden, 0..=100).text("Khử nhiễu (server)")).changed();
-            s_changed |= ui.add(egui::Slider::new(&mut self.s.psharp, 0..=100).text("Làm nét (server)")).changed();
-            s_changed |= ui.checkbox(&mut self.s.send, "Gửi ảnh lên server khử nhiễu").changed();
+            s_changed |= combo(ui, "AI khử nhiễu / nhòe (NAFNet)", &mut self.s.ai, &["Tắt", "Khử nhiễu", "Khử nhòe", "Cả hai"]);
+            s_changed |= combo(ui, "Độ phân giải xử lý AI", &mut self.s.ai_res, &["Nhanh (≤1024 px)", "Cân bằng (≤1536 px)", "Chất lượng (≤2048 px)"]);
+            ui.label("Cần tệp mô hình trong thư mục models cạnh config.txt; chạy sau khi chụp, mất vài chục giây.");
+            s_changed |= ui.checkbox(&mut self.s.perf, "Hiện thông số hiệu năng (fps, ms)").changed();
             ui.separator();
             ui.strong("Video");
             reopen |= combo(ui, "Độ phân giải", &mut self.s.vres, &["1080p", "720p", "4K"]);
@@ -1773,5 +1847,6 @@ impl eframe::App for App {
                 self.sync_ctl();
             }
         }
+        self.perf_upd_us += t_up.elapsed().as_micros() as u64;
     }
 }
