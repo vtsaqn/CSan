@@ -1,6 +1,20 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0112.26.2 — 01/12/2026
+- **Ảnh Live cho phép chụp liên tiếp**: bấm chụp tiếp khi ảnh trước chưa xử lý xong. Trước đây lần bấm sau ghi đè lần chờ trước nên mất ảnh trước và có thể gán nhầm ảnh với clip.
+  - Hàng đợi tối đa 4 ảnh Live đang xử lý cùng lúc (vượt thì báo "Đang xử lý các ảnh Live trước, đợi một chút…" và bỏ qua lần bấm đó); ảnh JPEG, mốc cảm biến và clip đều ghép theo đúng thứ tự bấm.
+  - Mỗi ảnh có clip riêng đối xứng quanh mốc của nó (các clip có thể chồng nhau về thời gian khi bấm sát nhau); bộ đệm vòng 6 s đủ cho các lần bấm cách nhau tới vài giây.
+  - Đếm số lần chờ mốc thời gian cảm biến thay vì cờ bật/tắt (chụp liên tiếp cần nhiều mốc); lệnh chụp lỗi thì huỷ đúng lần đánh dấu đó để không lệch mốc các lần sau.
+
+## 0112.26 — 01/12/2026
+- **Ảnh Live: khung chính nằm đúng GIỮA clip (1,5 s trước + 1,5 s sau)**:
+  - Trước đây mốc giữa clip lấy từ khung mới nhất của bộ mã hóa video lúc bấm nút, trong khi ảnh JPEG thật được chụp muộn hơn (độ trễ bộ mã hóa + độ trễ chụp JPEG) nên ảnh chính lệch khỏi giữa clip. Nay lấy đúng mốc thời gian cảm biến (`SENSOR_TIMESTAMP`) của ảnh JPEG làm tâm; nếu máy không trả mốc này hoặc mốc lệch bất thường thì dùng lại cách cũ.
+  - Phần sau ảnh chính cắt bằng đúng phần trước (clip bắt đầu ở khung chủ đạo gần nhất mốc −1,5 s nên mỗi bên ≈1,5 s, tổng ≈3 s, sai số vài chục đến ~125 ms mỗi bên do chu kỳ khung chủ đạo 0,25 s).
+  - Chờ đủ ~1,7 s sau mốc mới dựng clip (trước là 1,5 s).
+- **Độ phân giải ảnh "12MP" chỉ ra ~7MP (cả ảnh thường lẫn Live)**: mức tối đa trước đây chặn ở 12,6 MP nên kích thước 13 MP (4160x3120 = 13,0 MP, rất phổ biến) bị loại và app rơi xuống cỡ ~7–8 MP. Nay mức tối đa chặn ở 20 MP. Đổi nhãn thành "Tối đa (≤ 20 MP)".
+  - Chip trên màn hình chụp hiện megapixel THẬT của ảnh đang chụp; Cài đặt hiện kích thước đang dùng và kích thước lớn nhất máy báo cho tỉ lệ đang chọn (để kiểm chứng nếu vẫn thấp).
+
 ## 2811.26.2 — 28/11/2026
 - **Sửa lag sau bản tối ưu trước** (hoàn tác hai thay đổi đổi nhịp lập lịch mà tác giả gốc chưa từng dùng, nghi là nguyên nhân):
   - Giao diện lại `request_repaint()` mỗi khung như bản gốc (vẽ theo nhịp quét màn hình). Bản trước chuyển sang vẽ theo sự kiện camera + nhịp 33 ms làm giao diện chỉ ~30 fps, cảm giác trễ.

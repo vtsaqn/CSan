@@ -149,6 +149,8 @@ const T_ACTIVE_ARRAY: u32 = 983040;
 const T_PHYS_SIZE: u32 = 983045;
 const T_EXPOSURE_TIME: u32 = 917504;
 const T_SENSITIVITY: u32 = 917506;
+/// ACAMERA_SENSOR_TIMESTAMP (ns): thời điểm bắt đầu phơi sáng của khung; cùng hệ thời gian với pts khung hình gửi bộ mã hóa
+const T_SENSOR_TIMESTAMP: u32 = 917520;
 const T_APERTURE: u32 = 524288;
 const T_FOCAL: u32 = 524290;
 const T_FLASH_STATE: u32 = 262149;
@@ -215,6 +217,14 @@ unsafe extern "C" fn on_capture_done(ctx: *mut c_void, _s: *mut ACameraCaptureSe
             v.push(m);
         }
     }
+    // Ảnh Live: gửi mốc thời gian cảm biến của ảnh chính cho luồng Live để cắt clip đối xứng quanh đúng khoảnh khắc chụp
+    if sh.live_armed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| if v > 0 { Some(v - 1) } else { None }).is_ok() {
+        if let (Some(ts), Ok(g)) = (read_i64(md, T_SENSOR_TIMESTAMP), sh.live_tx.lock()) {
+            if let Some(tx) = g.as_ref() {
+                let _ = tx.send(ts / 1000);
+            }
+        }
+    }
 }
 
 pub struct Shared {
@@ -226,6 +236,10 @@ pub struct Shared {
     pub lost: AtomicBool,
     pub closing: AtomicBool,
     /// thống kê cảnh (từ khung xem trước): độ sáng TB 0..255, tỉ lệ tối/sáng theo ‰
+    /// đang chờ mốc thời gian cảm biến của ảnh Live vừa bấm chụp
+    /// số lần chụp Live đã bấm mà chưa nhận mốc thời gian cảm biến (chụp liên tiếp có thể > 1)
+    pub live_armed: AtomicU32,
+    pub live_tx: Mutex<Option<std::sync::mpsc::Sender<i64>>>,
     /// thời gian chuyển một khung xem trước YUV→RGB (µs, trung bình trượt) — hiện ở bảng hiệu năng
     pub conv_us: AtomicU32,
     pub luma: AtomicU32,
@@ -735,6 +749,8 @@ pub struct Camera {
     pub video: bool,
     pub vsize: (i32, i32),
     pub jsize: (i32, i32),
+    /// mọi kích thước JPEG máy báo (để hiện trong Cài đặt)
+    pub jpg_sizes: Vec<(i32, i32)>,
     pub rec: Option<video::Recorder>,
     enc: Option<video::Encoder>,
     live: Option<video::Live>,
@@ -863,8 +879,10 @@ impl Camera {
 
             // chọn kích thước
             let aspect = if o.wide { (16, 9) } else { (4, 3) };
-            // độ phân giải ảnh: 0 = 12 MP (tối đa), 1 = 8 MP, 2 = 4 MP, 3 = 2 MP
-            let cap = [12_600_000i64, 8_400_000, 4_300_000, 2_200_000][(o.pres as usize).min(3)];
+            // độ phân giải ảnh: 0 = tối đa, 1 = 8 MP, 2 = 4 MP, 3 = 2 MP
+            // Mức tối đa trước đây chặn ở 12,6 MP nên cảm biến 13 MP (4160x3120 = 13,0 MP) bị loại và rơi xuống ~7–8 MP;
+            // nay là 20 MP (vẫn loại các chế độ 48/50/108 MP của cảm biến lớn: chậm, tốn RAM, hay không ổn định).
+            let cap = [20_000_000i64, 8_400_000, 4_300_000, 2_200_000][(o.pres as usize).min(3)];
             let (jmax, pmax): (i64, i64) = if o.compat { (cap.min(3_300_000), 400_000) } else { (cap, 1_400_000) };
             let jsize = pick_aspect(&jpg, aspect, jmax).or_else(|| largest_under(&jpg, jmax)).unwrap_or(if o.compat { (1280, 720) } else { (1920, 1080) });
             let target_h = match o.vres {
@@ -923,6 +941,8 @@ impl Camera {
                 metas: Mutex::new(Vec::new()),
                 torch_shot: AtomicBool::new(false),
                 conv_us: AtomicU32::new(0),
+                live_armed: AtomicU32::new(0),
+                live_tx: Mutex::new(None),
                 luma: AtomicU32::new(128),
                 dark_pm: AtomicU32::new(0),
                 bright_pm: AtomicU32::new(0),
@@ -945,6 +965,7 @@ impl Camera {
                 video: o.video || o.stream.is_some(),
                 vsize,
                 jsize,
+                jpg_sizes: jpg.clone(),
                 rec: None,
                 enc: None,
                 live: None,
@@ -1111,6 +1132,11 @@ impl Camera {
             if o.live {
                 if let Some(enc) = c.enc.take() {
                     c.live = Some(video::Live::start(enc, o.dir.clone(), c.info.sensor_ori, o.live_audio));
+                    if let Some(l) = c.live.as_ref() {
+                        if let Ok(mut g) = c.sh.live_tx.lock() {
+                            *g = Some(l.sender());
+                        }
+                    }
                     c.ctl.recording = true;
                 }
             }
@@ -1439,10 +1465,19 @@ impl Camera {
     pub fn live_mark(&self) -> bool {
         match &self.live {
             Some(l) => {
+                self.sh.live_armed.fetch_add(1, Ordering::SeqCst);
                 l.mark();
                 true
             }
             None => false,
+        }
+    }
+
+    /// Lệnh chụp Live vừa bấm bị lỗi: bỏ lần đánh dấu gần nhất để không lệch mốc của các lần sau.
+    pub fn live_unmark(&self) {
+        let _ = self.sh.live_armed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| if v > 0 { Some(v - 1) } else { None });
+        if let Some(l) = &self.live {
+            l.cancel();
         }
     }
 

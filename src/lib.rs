@@ -226,6 +226,8 @@ const SRATIO_NAMES: [&str; 7] = ["16:9", "9:16", "4:3", "3:4", "1:1", "3:2", "2:
 const TIMERS: [u64; 3] = [0, 3, 10];
 /// số ảnh mỗi loạt khi gộp giảm nhiễu
 const BURST_N: usize = 5;
+/// số ảnh Live tối đa đang chờ xử lý cùng lúc (chụp liên tiếp)
+const LIVE_MAX_PEND: usize = 4;
 const TIKD: [i64; 3] = [15, 30, 60];
 const SPD: [f32; 5] = [3.0, 2.0, 1.0, 0.5, 0.25];
 
@@ -312,7 +314,7 @@ struct App {
     focus_ring: Option<(egui::Pos2, Instant)>,
     level: Option<level::Level>,
     compat: bool,
-    live_pend: Option<LivePend>,
+    live_pend: Vec<LivePend>,
     tracks: Vec<media::Track>,
     zoom_t: f32,
     zoom_c: f32,
@@ -385,7 +387,7 @@ impl App {
             focus_ring: None,
             level: None,
             compat: false,
-            live_pend: None,
+            live_pend: Vec::new(),
             tracks: Vec::new(),
             zoom_t: 1.0,
             zoom_c: 1.0,
@@ -841,8 +843,9 @@ impl App {
                     self.set_status("Đang gộp loạt ảnh…");
                     self.spawn_save(v, 2);
                 }
-            } else if let Some(lp) = self.live_pend.as_mut() {
-                if lp.jpeg.is_none() {
+            } else if !self.live_pend.is_empty() {
+                // ảnh JPEG về theo đúng thứ tự bấm: gán cho lần chụp Live đầu tiên còn thiếu ảnh
+                if let Some(lp) = self.live_pend.iter_mut().find(|l| l.jpeg.is_none()) {
                     lp.jpeg = Some(sh);
                 }
             } else {
@@ -852,16 +855,19 @@ impl App {
         // Live: clip về từ bộ đệm vòng
         let clips = self.cam.as_ref().map(|c| c.take_clips()).unwrap_or_default();
         for r in clips {
-            if let Some(lp) = self.live_pend.as_mut() {
+            // clip cũng về theo đúng thứ tự bấm
+            if let Some(lp) = self.live_pend.iter_mut().find(|l| l.clip.is_none()) {
                 lp.clip = Some(r);
             }
         }
-        let ready = match &self.live_pend {
-            Some(lp) => (lp.jpeg.is_some() && lp.clip.is_some()) || (lp.jpeg.is_some() && lp.t.elapsed() > Duration::from_secs(8)),
-            None => false,
-        };
-        if ready {
-            if let Some(lp) = self.live_pend.take() {
+        let mut i = 0;
+        while i < self.live_pend.len() {
+            let ready = {
+                let lp = &self.live_pend[i];
+                (lp.jpeg.is_some() && lp.clip.is_some()) || (lp.jpeg.is_some() && lp.t.elapsed() > Duration::from_secs(8))
+            };
+            if ready {
+                let lp = self.live_pend.remove(i);
                 let clip = match lp.clip {
                     Some(Ok(c)) => Some(c),
                     Some(Err(e)) => {
@@ -871,11 +877,11 @@ impl App {
                     None => None,
                 };
                 self.spawn_live(lp.jpeg.unwrap_or_default(), clip);
+            } else {
+                i += 1;
             }
         }
-        if self.live_pend.as_ref().map(|l| l.t.elapsed() > Duration::from_secs(15)).unwrap_or(false) {
-            self.live_pend = None;
-        }
+        self.live_pend.retain(|l| l.t.elapsed() <= Duration::from_secs(15));
         let bexp = self.burst_buf.as_ref().map(|(_, t)| t.elapsed() > Duration::from_secs(12)).unwrap_or(false);
         if bexp {
             if let Some((v, _)) = self.burst_buf.take() {
@@ -924,10 +930,18 @@ impl App {
             }
         };
         if self.mode == 1 {
+            if self.live_pend.len() >= LIVE_MAX_PEND {
+                self.set_status("Đang xử lý các ảnh Live trước, đợi một chút…");
+                return;
+            }
             let r = match &self.cam {
                 Some(c) => {
                     if c.live_mark() {
-                        Some(c.shoot())
+                        let r = c.shoot();
+                        if r.is_err() {
+                            c.live_unmark();
+                        }
+                        Some(r)
                     } else {
                         None
                     }
@@ -936,8 +950,10 @@ impl App {
             };
             match r {
                 Some(Ok(_)) => {
-                    self.live_pend = Some(LivePend { jpeg: None, clip: None, t: Instant::now() });
-                    self.set_status("Đang chụp Live… giữ yên máy 1,5 giây");
+                    self.live_pend.push(LivePend { jpeg: None, clip: None, t: Instant::now() });
+                    let n = self.live_pend.len();
+                    let msg = if n > 1 { format!("Đang chụp Live… ({} ảnh đang xử lý)", n) } else { "Đang chụp Live… giữ yên máy 1,5 giây".to_string() };
+                    self.set_status(&msg);
                 }
                 Some(Err(e)) => self.set_status(&e),
                 None => self.set_status("Live chưa sẵn sàng"),
@@ -1460,7 +1476,12 @@ impl eframe::App for App {
                                 self.s.tm = (self.s.tm + 1) % 3;
                                 s_changed = true;
                             }
-                            if chip(ui, ["12MP", "8MP", "4MP", "2MP"][self.s.pres.clamp(0, 3) as usize], false).clicked() {
+                            // hiện megapixel THẬT của ảnh đang chụp (nếu camera đã mở), tránh nhầm với mức đã chọn
+                            let pres_lab = match &self.cam {
+                                Some(c) => format!("{:.0}MP", c.jsize.0 as f32 * c.jsize.1 as f32 / 1e6),
+                                None => ["MAX", "8MP", "4MP", "2MP"][self.s.pres.clamp(0, 3) as usize].to_string(),
+                            };
+                            if chip(ui, &pres_lab, false).clicked() {
                                 self.s.pres = (self.s.pres + 1) % 4;
                                 s_changed = true;
                                 reopen = true;
@@ -1744,7 +1765,20 @@ impl eframe::App for App {
             s_changed |= ui.checkbox(&mut self.s.level, "Thước thăng bằng").changed();
             s_changed |= ui.checkbox(&mut self.s.exif, "Ghi thông số chụp vào ảnh (EXIF: máy, mm, ISO, f, EV, tốc độ, flash)").changed();
             reopen |= combo(ui, "Tỉ lệ", &mut self.s.ratio, &["4:3", "16:9"]);
-            reopen |= combo(ui, "Độ phân giải ảnh", &mut self.s.pres, &["12 MP (tối đa)", "8 MP", "4 MP", "2 MP"]);
+            reopen |= combo(ui, "Độ phân giải ảnh", &mut self.s.pres, &["Tối đa (≤ 20 MP)", "8 MP", "4 MP", "2 MP"]);
+            if let Some(c) = &self.cam {
+                let mp = |s: (i32, i32)| s.0 as f32 * s.1 as f32 / 1e6;
+                ui.small(format!("Đang chụp: {}x{} ({:.1} MP)", c.jsize.0, c.jsize.1, mp(c.jsize)));
+                let asp = if self.s.ratio == 1 { (16i64, 9i64) } else { (4i64, 3i64) };
+                let best = c
+                    .jpg_sizes
+                    .iter()
+                    .filter(|s| (s.0 as i64 * asp.1 - s.1 as i64 * asp.0).abs() <= asp.0.max(asp.1))
+                    .max_by_key(|s| s.0 as i64 * s.1 as i64);
+                if let Some(b) = best {
+                    ui.small(format!("Lớn nhất máy báo cho tỉ lệ này: {}x{} ({:.1} MP)", b.0, b.1, mp(*b)));
+                }
+            }
             s_changed |= combo(ui, "HDR", &mut self.s.hdr, &["Tắt", "Tự động", "Bật"]);
             s_changed |= combo(ui, "Gộp loạt (giảm nhiễu)", &mut self.s.burst, &["Tắt", "Tự động (cảnh tối)", "Bật"]);
             s_changed |= combo(ui, "Chụp đêm", &mut self.s.night, &["Tắt", "Tự động", "Bật"]);
