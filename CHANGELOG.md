@@ -1,6 +1,14 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0212.26 — 02/12/2026
+- **Flash cho ảnh Live** (trước đây không hoạt động): nhánh chụp Live thoát sớm, không bao giờ tới logic flash. Nay Live dùng cùng chuỗi đo sáng như ảnh thường nhưng giữ đèn sáng liên tục:
+  bật đèn 1,5 s (AF/WB/ISO/tốc độ hội tụ) → khoá AE/AWB/AF → chụp Live (đèn vẫn sáng) → giữ đèn thêm ~1,9 s tới hết phần sau của clip → tắt đèn, nhả khoá.
+  Không dùng kiểu "tắt 0,25 s rồi bắn 0,1 s" cho Live vì clip 3 s sẽ chứa cả cảnh đèn tắt/bật giữa chừng. Trong lúc chạy chuỗi flash, bấm chụp tiếp bị bỏ qua (chụp liên tiếp Live chỉ áp dụng khi không dùng flash).
+- **Giảm giật/lag — chất lượng xem trước thích ứng** (Cài đặt → "Chất lượng xem trước": Tự động / Cao / Thấp):
+  khi chuyển ảnh xem trước > 22 ms/khung hoặc vẽ giao diện > 14 ms/khung liên tục ~2 giây, tự giảm độ phân giải xem trước còn 1/2 mỗi chiều (nhẹ hơn ~4 lần: chuyển YUV→RGB, bộ nhớ, tải texture lên GPU); êm trở lại (<4 ms và <5 ms) ~10 giây thì tăng lại. Ảnh chụp và video không bị ảnh hưởng. "Cao" luôn đầy đủ, "Thấp" luôn giảm.
+- Bảng hiệu năng thêm hệ số xem trước hiện tại ("xem trước 1/N").
+
 ## 0112.26.3 — 01/12/2026
 - **Đổi cơ chế flash** (chế độ Flash Tự động/Bật, ảnh thường): bấm chụp →
   1. bật đèn 1,5 s để máy tự lấy nét, cân bằng trắng, ISO, tốc độ;

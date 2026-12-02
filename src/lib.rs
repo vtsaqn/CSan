@@ -69,6 +69,7 @@ struct Set {
     ai: i32,
     ai_res: i32,
     perf: bool,
+    pq: i32,
     ifmt: i32,
     iq: i32,
     hdr: i32,
@@ -122,6 +123,7 @@ impl Set {
             ai: c.int("ai", 0) as i32,
             ai_res: c.int("ai_res", 0) as i32,
             perf: c.boolean("perf", false),
+            pq: c.int("pq", 0) as i32,
             ifmt: c.int("ifmt", 0) as i32,
             iq: c.int("iq", 95) as i32,
             hdr: c.int("hdr", 0) as i32,
@@ -175,6 +177,7 @@ impl Set {
         c.set("ai", self.ai.to_string());
         c.set("ai_res", self.ai_res.to_string());
         c.set("perf", b(self.perf));
+        c.set("pq", self.pq.to_string());
         c.set("ifmt", self.ifmt.to_string());
         c.set("iq", self.iq.to_string());
         c.set("hdr", self.hdr.to_string());
@@ -234,6 +237,8 @@ const FLASH_PRE_MS: u64 = 1500;
 const FLASH_DARK_MS: u64 = 250;
 /// Flash: thời gian bật đèn khi chụp (ms)
 const FLASH_PULSE_MS: u64 = 100;
+/// Flash Live: giữ đèn sau khi chụp cho tới hết phần 1,5 s sau của clip (ms)
+const FLASH_LIVE_HOLD_MS: u64 = 1900;
 
 /// Các pha của chuỗi chụp có flash; giá trị là lúc kết thúc pha.
 #[derive(Clone, Copy)]
@@ -241,6 +246,8 @@ enum FlashSeq {
     Pre(Instant),
     Dark(Instant),
     Fire(Instant),
+    /// chỉ Live: đèn giữ sáng suốt clip để video đồng nhất
+    LiveHold(Instant),
 }
 const TIKD: [i64; 3] = [15, 30, 60];
 const SPD: [f32; 5] = [3.0, 2.0, 1.0, 0.5, 0.25];
@@ -321,6 +328,12 @@ struct App {
     perf_frames: u32,
     perf_upd_us: u64,
     perf_seq: u64,
+    ad_t: Instant,
+    ad_frames: u32,
+    ad_upd_us: u64,
+    ad_over: u32,
+    ad_calm: u32,
+    flash_live: bool,
     flash_seq: Option<FlashSeq>,
     user_torch: bool,
     timer_end: Option<Instant>,
@@ -393,6 +406,12 @@ impl App {
             perf_frames: 0,
             perf_upd_us: 0,
             perf_seq: 0,
+            ad_t: Instant::now(),
+            ad_frames: 0,
+            ad_upd_us: 0,
+            ad_over: 0,
+            ad_calm: 0,
+            flash_live: false,
             flash_seq: None,
             user_torch: false,
             timer_end: None,
@@ -722,20 +741,61 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // Chất lượng xem trước thích ứng: quá tải (chuyển ảnh chậm hoặc vẽ chậm) thì giảm độ phân giải xem trước 1/2 mỗi chiều
+        // (nhẹ hơn ~4 lần: chuyển ảnh, bộ nhớ, tải lên GPU); êm trở lại thì tăng lại. Ảnh chụp/quay không bị ảnh hưởng.
+        if self.ad_t.elapsed() >= Duration::from_secs(1) {
+            let frames = self.ad_frames.max(1) as f32;
+            let upd_ms = self.ad_upd_us as f32 / 1000.0 / frames;
+            self.ad_t = Instant::now();
+            self.ad_frames = 0;
+            self.ad_upd_us = 0;
+            if let Some(c) = &self.cam {
+                let conv_ms = c.sh.conv_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                let cur = c.sh.prev_div.load(Ordering::Relaxed);
+                let want: u32 = match self.s.pq {
+                    1 => 1,
+                    2 => 2,
+                    _ => {
+                        if conv_ms > 22.0 || upd_ms > 14.0 {
+                            self.ad_over += 1;
+                            self.ad_calm = 0;
+                        } else if conv_ms < 4.0 && upd_ms < 5.0 {
+                            self.ad_calm += 1;
+                            self.ad_over = 0;
+                        } else {
+                            self.ad_over = 0;
+                            self.ad_calm = 0;
+                        }
+                        if cur == 1 && self.ad_over >= 2 {
+                            self.ad_over = 0;
+                            2
+                        } else if cur == 2 && self.ad_calm >= 10 {
+                            self.ad_calm = 0;
+                            1
+                        } else {
+                            cur
+                        }
+                    }
+                };
+                if want != cur {
+                    c.sh.prev_div.store(want, Ordering::Relaxed);
+                }
+            }
+        }
         if self.s.perf && self.perf_t.elapsed() >= Duration::from_secs(1) {
             let dt = self.perf_t.elapsed().as_secs_f32().max(0.001);
-            let (cam_fps, conv_ms) = match &self.cam {
+            let (cam_fps, conv_ms, pdiv) = match &self.cam {
                 Some(c) => {
                     let sq = c.sh.seq.load(std::sync::atomic::Ordering::Relaxed);
                     let d = sq.saturating_sub(self.perf_seq);
                     self.perf_seq = sq;
-                    (d as f32 / dt, c.sh.conv_us.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0)
+                    (d as f32 / dt, c.sh.conv_us.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0, c.sh.prev_div.load(std::sync::atomic::Ordering::Relaxed))
                 }
-                None => (0.0, 0.0),
+                None => (0.0, 0.0, 1),
             };
             let ui_fps = self.perf_frames as f32 / dt;
             let upd_ms = self.perf_upd_us as f32 / 1000.0 / (self.perf_frames.max(1) as f32);
-            self.set_status(&format!("cam {:.0} fps · chuyển ảnh {:.1} ms · UI {:.0} fps · vẽ {:.1} ms", cam_fps, conv_ms, ui_fps, upd_ms));
+            self.set_status(&format!("cam {:.0} fps · chuyển ảnh {:.1} ms · UI {:.0} fps · vẽ {:.1} ms · xem trước 1/{}", cam_fps, conv_ms, ui_fps, upd_ms, pdiv));
             self.perf_t = Instant::now();
             self.perf_frames = 0;
             self.perf_upd_us = 0;
@@ -784,14 +844,26 @@ impl App {
         if let Some(seq) = self.flash_seq {
             match seq {
                 FlashSeq::Pre(t) if now >= t => {
+                    let live = self.flash_live;
                     if let Some(c) = self.cam.as_mut() {
                         c.ctl.ae_lock = true;
                         c.ctl.awb_lock = true;
-                        c.ctl.torch = false;
+                        if !live {
+                            c.ctl.torch = false;
+                        }
                         let _ = c.apply();
                         c.af_lock();
                     }
-                    self.flash_seq = Some(FlashSeq::Dark(now + Duration::from_millis(FLASH_DARK_MS)));
+                    if live {
+                        // Live: giữ đèn sáng liên tục (clip 3 s sẽ chứa cả đoạn trước và sau ảnh chính, tắt/bật đèn giữa clip trông rất xấu)
+                        self.live_shoot();
+                        self.flash_seq = Some(FlashSeq::LiveHold(now + Duration::from_millis(FLASH_LIVE_HOLD_MS)));
+                    } else {
+                        self.flash_seq = Some(FlashSeq::Dark(now + Duration::from_millis(FLASH_DARK_MS)));
+                    }
+                }
+                FlashSeq::LiveHold(t) if now >= t => {
+                    self.flash_end();
                 }
                 FlashSeq::Dark(t) if now >= t => {
                     if let Some(c) = self.cam.as_mut() {
@@ -942,9 +1014,42 @@ impl App {
         }
     }
 
+    /// Chụp một ảnh Live (hàng đợi, mốc cảm biến, clip đối xứng).
+    fn live_shoot(&mut self) {
+        if self.live_pend.len() >= LIVE_MAX_PEND {
+            self.set_status("Đang xử lý các ảnh Live trước, đợi một chút…");
+            return;
+        }
+        let r = match &self.cam {
+            Some(c) => {
+                if c.live_mark() {
+                    let r = c.shoot();
+                    if r.is_err() {
+                        c.live_unmark();
+                    }
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        match r {
+            Some(Ok(_)) => {
+                self.live_pend.push(LivePend { jpeg: None, clip: None, t: Instant::now() });
+                let n = self.live_pend.len();
+                let msg = if n > 1 { format!("Đang chụp Live… ({} ảnh đang xử lý)", n) } else { "Đang chụp Live… giữ yên máy 1,5 giây".to_string() };
+                self.set_status(&msg);
+            }
+            Some(Err(e)) => self.set_status(&e),
+            None => self.set_status("Live chưa sẵn sàng"),
+        }
+    }
+
     /// Kết thúc chuỗi flash: tắt đèn (trừ khi người dùng đang bật đèn pin), nhả khoá AE/AWB/AF.
     fn flash_end(&mut self) {
         self.flash_seq = None;
+        self.flash_live = false;
         let keep = self.user_torch;
         if let Some(c) = self.cam.as_mut() {
             c.ctl.torch = keep;
@@ -972,30 +1077,19 @@ impl App {
                 self.set_status("Đang xử lý các ảnh Live trước, đợi một chút…");
                 return;
             }
-            let r = match &self.cam {
-                Some(c) => {
-                    if c.live_mark() {
-                        let r = c.shoot();
-                        if r.is_err() {
-                            c.live_unmark();
-                        }
-                        Some(r)
-                    } else {
-                        None
-                    }
+            // Flash cho Live: nhánh này trước đây thoát sớm nên không bao giờ chạy logic flash
+            let need_flash = has_flash && (self.s.flash == 2 || (self.s.flash == 1 && luma < 70));
+            if need_flash && !self.user_torch {
+                if let Some(c) = self.cam.as_mut() {
+                    c.ctl.torch = true;
+                    let _ = c.apply();
                 }
-                None => None,
-            };
-            match r {
-                Some(Ok(_)) => {
-                    self.live_pend.push(LivePend { jpeg: None, clip: None, t: Instant::now() });
-                    let n = self.live_pend.len();
-                    let msg = if n > 1 { format!("Đang chụp Live… ({} ảnh đang xử lý)", n) } else { "Đang chụp Live… giữ yên máy 1,5 giây".to_string() };
-                    self.set_status(&msg);
-                }
-                Some(Err(e)) => self.set_status(&e),
-                None => self.set_status("Live chưa sẵn sàng"),
+                self.flash_live = true;
+                self.flash_seq = Some(FlashSeq::Pre(Instant::now() + Duration::from_millis(FLASH_PRE_MS)));
+                self.set_status("Flash Live: bật đèn để đo sáng và lấy nét, giữ yên máy…");
+                return;
             }
+            self.live_shoot();
             return;
         }
         let hm = self.s.hdr;
@@ -1316,6 +1410,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let t_up = Instant::now();
         self.perf_frames += 1;
+        self.ad_frames += 1;
         ctx.request_repaint();
         self.tick();
         self.upload_frame(ctx);
@@ -1827,6 +1922,7 @@ impl eframe::App for App {
             s_changed |= combo(ui, "AI khử nhiễu / nhòe (NAFNet)", &mut self.s.ai, &["Tắt", "Khử nhiễu", "Khử nhòe", "Cả hai"]);
             s_changed |= combo(ui, "Độ phân giải xử lý AI", &mut self.s.ai_res, &["Nhanh (≤1024 px)", "Cân bằng (≤1536 px)", "Chất lượng (≤2048 px)"]);
             ui.label("Cần tệp mô hình trong thư mục models cạnh config.txt; chạy sau khi chụp, mất vài chục giây.");
+            s_changed |= combo(ui, "Chất lượng xem trước", &mut self.s.pq, &["Tự động (giảm khi giật)", "Cao (đầy đủ)", "Thấp (nhẹ, mượt)"]);
             s_changed |= ui.checkbox(&mut self.s.perf, "Hiện thông số hiệu năng (fps, ms)").changed();
             ui.separator();
             ui.strong("Video");
@@ -1920,6 +2016,8 @@ impl eframe::App for App {
                 self.sync_ctl();
             }
         }
-        self.perf_upd_us += t_up.elapsed().as_micros() as u64;
+        let el = t_up.elapsed().as_micros() as u64;
+        self.perf_upd_us += el;
+        self.ad_upd_us += el;
     }
 }

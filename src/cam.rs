@@ -236,6 +236,8 @@ pub struct Shared {
     pub lost: AtomicBool,
     pub closing: AtomicBool,
     /// thống kê cảnh (từ khung xem trước): độ sáng TB 0..255, tỉ lệ tối/sáng theo ‰
+    /// hệ số giảm độ phân giải xem trước (1 = đầy đủ, 2 = 1/2 mỗi chiều ~ nhẹ hơn 4 lần); giao diện tự chỉnh khi máy quá tải
+    pub prev_div: AtomicU32,
     /// đang chờ mốc thời gian cảm biến của ảnh Live vừa bấm chụp
     /// số lần chụp Live đã bấm mà chưa nhận mốc thời gian cảm biến (chụp liên tiếp có thể > 1)
     pub live_armed: AtomicU32,
@@ -358,7 +360,10 @@ unsafe fn convert(sh: &Shared, img: *mut AImage) {
         return;
     }
     let rot = sh.rot;
-    let (dw, dh) = if rot == 90 || rot == 270 { (ch, cw) } else { (cw, ch) };
+    let (dwf, dhf) = if rot == 90 || rot == 270 { (ch, cw) } else { (cw, ch) };
+    // quá tải thì lấy mẫu thưa 1 trong f điểm theo mỗi chiều (chỉ ảnh xem trước; ảnh chụp/quay không bị ảnh hưởng)
+    let f = (sh.prev_div.load(Ordering::Relaxed) as usize).clamp(1, 3);
+    let (dw, dh) = ((dwf / f).max(1), (dhf / f).max(1));
     let last_y = (cy + ch - 1) * ys + cx + cw - 1;
     let last_u = ((cy + ch - 1) / 2) * us + ((cx + cw - 1) / 2) * ups;
     let last_v = ((cy + ch - 1) / 2) * vs + ((cx + cw - 1) / 2) * vps;
@@ -391,10 +396,10 @@ unsafe fn convert(sh: &Shared, img: *mut AImage) {
                     while bx < dw {
                         let bx_end = (bx + TILE).min(dw);
                         for ri in by..by_end {
-                            let dy = (y0 + ri) as isize;
+                            let dy = ((y0 + ri) * f) as isize;
                             let row = &mut chunk[ri * dw..ri * dw + dw];
                             for dx in bx..bx_end {
-                                let mx = (if mirror { dw - 1 - dx } else { dx }) as isize;
+                                let mx = (if mirror { dwf - 1 - dx * f } else { dx * f }) as isize;
                                 let px = p0x + pxx * mx + pxy * dy;
                                 let py = p0y + pyx * mx + pyy * dy;
                                 let ax = (cxi + px) as usize;
@@ -942,6 +947,7 @@ impl Camera {
                 torch_shot: AtomicBool::new(false),
                 conv_us: AtomicU32::new(0),
                 live_armed: AtomicU32::new(0),
+                prev_div: AtomicU32::new(1),
                 live_tx: Mutex::new(None),
                 luma: AtomicU32::new(128),
                 dark_pm: AtomicU32::new(0),
