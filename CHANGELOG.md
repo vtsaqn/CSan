@@ -1,6 +1,16 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0112.26.3 — 01/12/2026
+- **Đổi cơ chế flash** (chế độ Flash Tự động/Bật, ảnh thường): bấm chụp →
+  1. bật đèn 1,5 s để máy tự lấy nét, cân bằng trắng, ISO, tốc độ;
+  2. khoá AE/AWB/AF rồi tắt đèn 0,25 s;
+  3. bật đèn 0,1 s và chụp cùng lúc (khung chụp mang `FLASH_MODE=TORCH` nên đèn sáng đồng bộ với phơi sáng), rồi tắt đèn và nhả khoá.
+  - Việc khoá AE/AWB/AF là bổ sung để ảnh không bị cháy sáng: nếu không khoá, trong 0,25 s đèn tắt máy sẽ tăng phơi sáng cho cảnh tối rồi bị đèn bắn thêm vào.
+  - Hẹn giờ: đếm ngược xong mới bắt đầu chuỗi flash. Bấm chụp lần nữa trong lúc đang chạy chuỗi thì báo "Đang chụp flash…" và bỏ qua. Nếu đang bật đèn pin thủ công thì chụp thẳng như trước.
+  - Các mốc thời gian là hằng số `FLASH_PRE_MS` / `FLASH_DARK_MS` / `FLASH_PULSE_MS` trong `src/lib.rs`.
+  - Hàm mới `Camera::af_lock` / `af_unlock`.
+
 ## 0112.26.2 — 01/12/2026
 - **Ảnh Live cho phép chụp liên tiếp**: bấm chụp tiếp khi ảnh trước chưa xử lý xong. Trước đây lần bấm sau ghi đè lần chờ trước nên mất ảnh trước và có thể gán nhầm ảnh với clip.
   - Hàng đợi tối đa 4 ảnh Live đang xử lý cùng lúc (vượt thì báo "Đang xử lý các ảnh Live trước, đợi một chút…" và bỏ qua lần bấm đó); ảnh JPEG, mốc cảm biến và clip đều ghép theo đúng thứ tự bấm.

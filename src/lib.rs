@@ -228,6 +228,20 @@ const TIMERS: [u64; 3] = [0, 3, 10];
 const BURST_N: usize = 5;
 /// số ảnh Live tối đa đang chờ xử lý cùng lúc (chụp liên tiếp)
 const LIVE_MAX_PEND: usize = 4;
+/// Flash: bật đèn để máy hội tụ AF/WB/ISO/tốc độ (ms)
+const FLASH_PRE_MS: u64 = 1500;
+/// Flash: tắt đèn trước khi bắn (ms)
+const FLASH_DARK_MS: u64 = 250;
+/// Flash: thời gian bật đèn khi chụp (ms)
+const FLASH_PULSE_MS: u64 = 100;
+
+/// Các pha của chuỗi chụp có flash; giá trị là lúc kết thúc pha.
+#[derive(Clone, Copy)]
+enum FlashSeq {
+    Pre(Instant),
+    Dark(Instant),
+    Fire(Instant),
+}
 const TIKD: [i64; 3] = [15, 30, 60];
 const SPD: [f32; 5] = [3.0, 2.0, 1.0, 0.5, 0.25];
 
@@ -307,8 +321,7 @@ struct App {
     perf_frames: u32,
     perf_upd_us: u64,
     perf_seq: u64,
-    pending_shot: Option<Instant>,
-    torch_off_at: Option<Instant>,
+    flash_seq: Option<FlashSeq>,
     user_torch: bool,
     timer_end: Option<Instant>,
     focus_ring: Option<(egui::Pos2, Instant)>,
@@ -380,8 +393,7 @@ impl App {
             perf_frames: 0,
             perf_upd_us: 0,
             perf_seq: 0,
-            pending_shot: None,
-            torch_off_at: None,
+            flash_seq: None,
             user_torch: false,
             timer_end: None,
             focus_ring: None,
@@ -440,7 +452,7 @@ impl App {
         self.tex = None;
         self.hdr_buf = None;
         self.burst_buf = None;
-        self.pending_shot = None;
+        self.flash_seq = None;
         self.timer_end = None;
     }
 
@@ -766,27 +778,36 @@ impl App {
         }
         let now = Instant::now();
 
-        // đèn flash trước khi chụp
-        if let Some(t) = self.pending_shot {
-            if now >= t {
-                self.pending_shot = None;
-                if let Some(c) = &self.cam {
-                    if let Err(e) = c.shoot() {
-                        self.set_status(&e);
-                    }
-                }
-                self.torch_off_at = Some(now + Duration::from_millis(1500));
-            }
-        }
-        if let Some(t) = self.torch_off_at {
-            if now >= t {
-                self.torch_off_at = None;
-                if !self.user_torch {
+        // Chuỗi flash 3 pha: (1) bật đèn 1,5 s cho AF/WB/ISO/tốc độ hội tụ → (2) khoá AE/AWB/AF rồi tắt đèn 0,25 s →
+        // (3) bật đèn 0,1 s và chụp đúng lúc đó (khung chụp mang FLASH_MODE=TORCH nên đồng bộ với phơi sáng) → nhả khoá.
+        // Khoá AE/AWB giữ phơi sáng đã hội tụ khi có đèn, nên lúc bắn lại đúng độ sáng chứ không bị cháy sáng.
+        if let Some(seq) = self.flash_seq {
+            match seq {
+                FlashSeq::Pre(t) if now >= t => {
                     if let Some(c) = self.cam.as_mut() {
+                        c.ctl.ae_lock = true;
+                        c.ctl.awb_lock = true;
                         c.ctl.torch = false;
                         let _ = c.apply();
+                        c.af_lock();
                     }
+                    self.flash_seq = Some(FlashSeq::Dark(now + Duration::from_millis(FLASH_DARK_MS)));
                 }
+                FlashSeq::Dark(t) if now >= t => {
+                    if let Some(c) = self.cam.as_mut() {
+                        c.ctl.torch = true;
+                        let _ = c.apply();
+                    }
+                    let r = self.cam.as_ref().map(|c| c.shoot());
+                    if let Some(Err(e)) = r {
+                        self.set_status(&e);
+                    }
+                    self.flash_seq = Some(FlashSeq::Fire(now + Duration::from_millis(FLASH_PULSE_MS)));
+                }
+                FlashSeq::Fire(t) if now >= t => {
+                    self.flash_end();
+                }
+                _ => {}
             }
         }
 
@@ -921,6 +942,19 @@ impl App {
         }
     }
 
+    /// Kết thúc chuỗi flash: tắt đèn (trừ khi người dùng đang bật đèn pin), nhả khoá AE/AWB/AF.
+    fn flash_end(&mut self) {
+        self.flash_seq = None;
+        let keep = self.user_torch;
+        if let Some(c) = self.cam.as_mut() {
+            c.ctl.torch = keep;
+            c.ctl.ae_lock = false;
+            c.ctl.awb_lock = false;
+            let _ = c.apply();
+            c.af_unlock();
+        }
+    }
+
     fn capture(&mut self) {
         let (hdr_ok, has_flash, luma) = match &self.cam {
             Some(c) => (c.hdr_ok(), c.info.has_flash, c.sh.luma.load(Ordering::Relaxed)),
@@ -929,6 +963,10 @@ impl App {
                 return;
             }
         };
+        if self.flash_seq.is_some() {
+            self.set_status("Đang chụp flash, giữ yên máy…");
+            return;
+        }
         if self.mode == 1 {
             if self.live_pend.len() >= LIVE_MAX_PEND {
                 self.set_status("Đang xử lý các ảnh Live trước, đợi một chút…");
@@ -997,7 +1035,8 @@ impl App {
                 c.ctl.torch = true;
                 let _ = c.apply();
             }
-            self.pending_shot = Some(Instant::now() + Duration::from_millis(350));
+            self.flash_seq = Some(FlashSeq::Pre(Instant::now() + Duration::from_millis(FLASH_PRE_MS)));
+            self.set_status("Flash: bật đèn để đo sáng và lấy nét, giữ yên máy…");
             return;
         }
         let r = self.cam.as_ref().map(|c| c.shoot());

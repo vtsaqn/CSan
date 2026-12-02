@@ -1310,6 +1310,24 @@ impl Camera {
         self.af_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
+    /// Khoá lấy nét tại vị trí hiện tại (AF_TRIGGER_START ở chế độ liên tục giữ nguyên ống kính cho tới khi nhả).
+    pub fn af_lock(&mut self) {
+        if !self.sess.is_null() && !self.dev.is_null() {
+            unsafe {
+                self.af_trigger(1);
+            }
+        }
+    }
+
+    /// Nhả khoá lấy nét để AF liên tục chạy lại.
+    pub fn af_unlock(&mut self) {
+        if !self.sess.is_null() && !self.dev.is_null() {
+            unsafe {
+                self.af_trigger(2);
+            }
+        }
+    }
+
     /// Gọi định kỳ: hết hạn chạm lấy nét thì bỏ vùng AF/AE, huỷ khoá AF. Trước đây vùng này và khoá AF
     /// giữ mãi sau lần chạm đầu → máy không lấy nét lại khi cảnh đổi, đo sáng kẹt ở một điểm.
     pub fn focus_tick(&mut self) {
