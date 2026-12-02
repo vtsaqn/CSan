@@ -69,7 +69,6 @@ struct Set {
     ai: i32,
     ai_res: i32,
     perf: bool,
-    pq: i32,
     ifmt: i32,
     iq: i32,
     hdr: i32,
@@ -123,7 +122,6 @@ impl Set {
             ai: c.int("ai", 0) as i32,
             ai_res: c.int("ai_res", 0) as i32,
             perf: c.boolean("perf", false),
-            pq: c.int("pq", 0) as i32,
             ifmt: c.int("ifmt", 0) as i32,
             iq: c.int("iq", 95) as i32,
             hdr: c.int("hdr", 0) as i32,
@@ -177,7 +175,6 @@ impl Set {
         c.set("ai", self.ai.to_string());
         c.set("ai_res", self.ai_res.to_string());
         c.set("perf", b(self.perf));
-        c.set("pq", self.pq.to_string());
         c.set("ifmt", self.ifmt.to_string());
         c.set("iq", self.iq.to_string());
         c.set("hdr", self.hdr.to_string());
@@ -280,6 +277,14 @@ fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     ui.add(egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE)).fill(fill).rounding(10.0))
 }
 
+/// Hạ độ ưu tiên luồng hiện tại (nice 10) để xử lý nền (ghép/AI/lưu) không tranh CPU với camera và giao diện;
+/// luồng con tạo sau đó kế thừa mức này.
+fn lower_priority() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
 fn fmt_clock(ms: i64) -> String {
     let s = (ms / 1000).max(0);
     format!("{}:{:02}", s / 60, s % 60)
@@ -328,11 +333,6 @@ struct App {
     perf_frames: u32,
     perf_upd_us: u64,
     perf_seq: u64,
-    ad_t: Instant,
-    ad_frames: u32,
-    ad_upd_us: u64,
-    ad_over: u32,
-    ad_calm: u32,
     flash_live: bool,
     flash_seq: Option<FlashSeq>,
     user_torch: bool,
@@ -369,6 +369,12 @@ struct App {
     trim: Option<Trim>,
     /// đổi camera lúc đang quay VIDEO: lưu clip rồi tự quay tiếp bằng camera kia ngay khi mở xong
     resume_rec: bool,
+    /// luồng đang mở camera (mở camera lạnh mất 0,3–1,5 s, làm trên luồng giao diện sẽ đứng hình)
+    opening: Option<std::thread::JoinHandle<Result<cam::Camera, String>>>,
+    /// cấu hình đổi trong lúc đang mở → bỏ camera vừa mở, mở lại
+    open_stale: bool,
+    /// thời gian lệnh chụp gần nhất (µs) — hiện ở bảng hiệu năng
+    last_shoot_us: u64,
 }
 
 impl App {
@@ -406,11 +412,6 @@ impl App {
             perf_frames: 0,
             perf_upd_us: 0,
             perf_seq: 0,
-            ad_t: Instant::now(),
-            ad_frames: 0,
-            ad_upd_us: 0,
-            ad_over: 0,
-            ad_calm: 0,
             flash_live: false,
             flash_seq: None,
             user_torch: false,
@@ -445,6 +446,9 @@ impl App {
             tik_limit: None,
             trim: None,
             resume_rec: false,
+            opening: None,
+            open_stale: false,
+            last_shoot_us: 0,
         }
     }
 
@@ -467,6 +471,9 @@ impl App {
         self.zoom_t = 1.0;
         self.zoom_c = 1.0;
         self.cam = None;
+        if self.opening.is_some() {
+            self.open_stale = true;
+        }
         self.open_err = None;
         self.tex = None;
         self.hdr_buf = None;
@@ -554,6 +561,11 @@ impl App {
         let st = self.status.clone();
         let rot = self.cam.as_ref().map(|c| c.info.sensor_ori).unwrap_or(90);
         std::thread::spawn(move || {
+            lower_priority();
+            // xử lý nặng (AI/ghép) để lùi lại ~1,5 s sau lúc bấm chụp, tránh tranh tài nguyên với lúc camera đang bận nhất
+            if cfg.int("ai", 0) > 0 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
             let set = |m: &str| {
                 if let Ok(mut g) = st.lock() {
                     *g = m.to_string();
@@ -587,6 +599,7 @@ impl App {
         let dir = self.dir.clone();
         let st = self.status.clone();
         std::thread::spawn(move || {
+            lower_priority();
             let set = |m: &str| {
                 if let Ok(mut g) = st.lock() {
                     *g = m.to_string();
@@ -741,88 +754,61 @@ impl App {
     }
 
     fn tick(&mut self) {
-        // Chất lượng xem trước thích ứng: quá tải (chuyển ảnh chậm hoặc vẽ chậm) thì giảm độ phân giải xem trước 1/2 mỗi chiều
-        // (nhẹ hơn ~4 lần: chuyển ảnh, bộ nhớ, tải lên GPU); êm trở lại thì tăng lại. Ảnh chụp/quay không bị ảnh hưởng.
-        if self.ad_t.elapsed() >= Duration::from_secs(1) {
-            let frames = self.ad_frames.max(1) as f32;
-            let upd_ms = self.ad_upd_us as f32 / 1000.0 / frames;
-            self.ad_t = Instant::now();
-            self.ad_frames = 0;
-            self.ad_upd_us = 0;
-            if let Some(c) = &self.cam {
-                let conv_ms = c.sh.conv_us.load(Ordering::Relaxed) as f32 / 1000.0;
-                let cur = c.sh.prev_div.load(Ordering::Relaxed);
-                let want: u32 = match self.s.pq {
-                    1 => 1,
-                    2 => 2,
-                    _ => {
-                        if conv_ms > 22.0 || upd_ms > 14.0 {
-                            self.ad_over += 1;
-                            self.ad_calm = 0;
-                        } else if conv_ms < 4.0 && upd_ms < 5.0 {
-                            self.ad_calm += 1;
-                            self.ad_over = 0;
-                        } else {
-                            self.ad_over = 0;
-                            self.ad_calm = 0;
-                        }
-                        if cur == 1 && self.ad_over >= 2 {
-                            self.ad_over = 0;
-                            2
-                        } else if cur == 2 && self.ad_calm >= 10 {
-                            self.ad_calm = 0;
-                            1
-                        } else {
-                            cur
-                        }
-                    }
-                };
-                if want != cur {
-                    c.sh.prev_div.store(want, Ordering::Relaxed);
-                }
-            }
-        }
         if self.s.perf && self.perf_t.elapsed() >= Duration::from_secs(1) {
             let dt = self.perf_t.elapsed().as_secs_f32().max(0.001);
-            let (cam_fps, conv_ms, pdiv) = match &self.cam {
+            let (cam_fps, conv_ms) = match &self.cam {
                 Some(c) => {
                     let sq = c.sh.seq.load(std::sync::atomic::Ordering::Relaxed);
                     let d = sq.saturating_sub(self.perf_seq);
                     self.perf_seq = sq;
-                    (d as f32 / dt, c.sh.conv_us.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0, c.sh.prev_div.load(std::sync::atomic::Ordering::Relaxed))
+                    (d as f32 / dt, c.sh.conv_us.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0)
                 }
-                None => (0.0, 0.0, 1),
+                None => (0.0, 0.0),
             };
             let ui_fps = self.perf_frames as f32 / dt;
             let upd_ms = self.perf_upd_us as f32 / 1000.0 / (self.perf_frames.max(1) as f32);
-            self.set_status(&format!("cam {:.0} fps · chuyển ảnh {:.1} ms · UI {:.0} fps · vẽ {:.1} ms · xem trước 1/{}", cam_fps, conv_ms, ui_fps, upd_ms, pdiv));
+            self.set_status(&format!("cam {:.0} fps · chuyển ảnh {:.1} ms · UI {:.0} fps · vẽ {:.1} ms · lệnh chụp {:.0} ms", cam_fps, conv_ms, ui_fps, upd_ms, self.last_shoot_us as f32 / 1000.0));
             self.perf_t = Instant::now();
             self.perf_frames = 0;
             self.perf_upd_us = 0;
         }
-        // mở camera khi đủ quyền
-        if self.cam.is_none() && self.open_err.is_none() && self.last_check.elapsed() > Duration::from_millis(500) {
-            self.last_check = Instant::now();
-            if perm::has(&self.droid, CAM_PERM) {
-                match cam::Camera::open(self.open_opts()) {
-                    Ok(c) => {
-                        self.cam = Some(c);
-                        self.sync_ctl();
-                        if self.resume_rec {
-                            self.resume_rec = false;
-                            self.toggle_record();
+        // Mở camera chạy trên luồng nền: giao diện không đứng hình trong lúc HAL/bộ mã hóa/âm thanh khởi tạo (đặc biệt lần mở đầu tiên).
+        if self.opening.as_ref().map(|h| h.is_finished()).unwrap_or(false) {
+            if let Some(h) = self.opening.take() {
+                let res = h.join().unwrap_or_else(|_| Err("Luồng mở camera bị lỗi".to_string()));
+                if self.open_stale {
+                    // cấu hình đã đổi trong lúc mở: bỏ camera này, vòng sau mở lại theo cấu hình mới
+                    self.open_stale = false;
+                    drop(res);
+                } else {
+                    match res {
+                        Ok(c) => {
+                            self.cam = Some(c);
+                            self.sync_ctl();
+                            if self.resume_rec {
+                                self.resume_rec = false;
+                                self.toggle_record();
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if !self.compat {
-                            self.compat = true;
-                            self.set_status(&format!("Camera lỗi ({}) → thử chế độ tương thích", e));
-                        } else {
-                            self.resume_rec = false;
-                            self.open_err = Some(e);
+                        Err(e) => {
+                            if !self.compat {
+                                self.compat = true;
+                                self.set_status(&format!("Camera lỗi ({}) → thử chế độ tương thích", e));
+                            } else {
+                                self.resume_rec = false;
+                                self.open_err = Some(e);
+                            }
                         }
                     }
                 }
+            }
+        }
+        // mở camera khi đủ quyền
+        if self.cam.is_none() && self.open_err.is_none() && self.opening.is_none() && self.last_check.elapsed() > Duration::from_millis(500) {
+            self.last_check = Instant::now();
+            if perm::has(&self.droid, CAM_PERM) {
+                let o = self.open_opts();
+                self.opening = Some(std::thread::spawn(move || cam::Camera::open(o)));
             } else if !self.perm_asked {
                 self.perm_asked = true;
                 perm::request(&self.droid, &[CAM_PERM, MIC_PERM]);
@@ -1023,7 +1009,9 @@ impl App {
         let r = match &self.cam {
             Some(c) => {
                 if c.live_mark() {
+                    let t_s = Instant::now();
                     let r = c.shoot();
+                    self.last_shoot_us = t_s.elapsed().as_micros() as u64;
                     if r.is_err() {
                         c.live_unmark();
                     }
@@ -1326,6 +1314,10 @@ impl App {
     /// - Đang livestream: giữ nguyên bộ mã hóa + kết nối RTMP, chỉ đóng/mở lại camera (hình đứng ~0,5–1 giây, không ngắt luồng).
     /// - Đang quay VIDEO: lưu clip hiện tại rồi tự quay tiếp bằng camera còn lại (ra 2 tệp).
     fn flip_camera(&mut self) {
+        if self.opening.is_some() {
+            self.set_status("Đang mở camera, đợi một chút…");
+            return;
+        }
         let streaming = self.cam.as_ref().map(|c| c.is_streaming()).unwrap_or(false);
         let rec_video = self.mode == 2 && self.cam.as_ref().map(|c| c.rec.is_some()).unwrap_or(false);
         self.front = !self.front;
@@ -1410,7 +1402,6 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let t_up = Instant::now();
         self.perf_frames += 1;
-        self.ad_frames += 1;
         ctx.request_repaint();
         self.tick();
         self.upload_frame(ctx);
@@ -1922,7 +1913,6 @@ impl eframe::App for App {
             s_changed |= combo(ui, "AI khử nhiễu / nhòe (NAFNet)", &mut self.s.ai, &["Tắt", "Khử nhiễu", "Khử nhòe", "Cả hai"]);
             s_changed |= combo(ui, "Độ phân giải xử lý AI", &mut self.s.ai_res, &["Nhanh (≤1024 px)", "Cân bằng (≤1536 px)", "Chất lượng (≤2048 px)"]);
             ui.label("Cần tệp mô hình trong thư mục models cạnh config.txt; chạy sau khi chụp, mất vài chục giây.");
-            s_changed |= combo(ui, "Chất lượng xem trước", &mut self.s.pq, &["Tự động (giảm khi giật)", "Cao (đầy đủ)", "Thấp (nhẹ, mượt)"]);
             s_changed |= ui.checkbox(&mut self.s.perf, "Hiện thông số hiệu năng (fps, ms)").changed();
             ui.separator();
             ui.strong("Video");
@@ -2016,8 +2006,6 @@ impl eframe::App for App {
                 self.sync_ctl();
             }
         }
-        let el = t_up.elapsed().as_micros() as u64;
-        self.perf_upd_us += el;
-        self.ad_upd_us += el;
+        self.perf_upd_us += t_up.elapsed().as_micros() as u64;
     }
 }

@@ -1,6 +1,12 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0212.26.2 — 02/12/2026
+- **Gỡ "Chất lượng xem trước" thích ứng** (bản trước): hạ độ phân giải xem trước không hết lag nên đưa xem trước về bình thường (luôn đầy đủ), bỏ cài đặt tương ứng.
+- **Lag lúc vừa mở app (lần đầu nặng, các lần sau nhẹ hơn)**: camera được mở ngay trên luồng giao diện nên mọi thứ đứng hình suốt lúc HAL camera, bộ mã hóa Live và âm thanh khởi tạo (lần đầu nguội mất lâu nhất). Nay mở camera trên luồng nền; giao diện vẫn chạy trong lúc mở. Đổi cấu hình giữa chừng thì bỏ camera vừa mở và mở lại; đổi camera trước/sau trong lúc đang mở bị bỏ qua.
+- **Xử lý sau khi chụp chạy nền, ưu tiên thấp**: luồng lưu ảnh/Live/HDR/gộp loạt/AI hạ độ ưu tiên (nice 10) để không tranh CPU với camera và giao diện; xử lý AI lùi ~1,5 s sau lúc bấm chụp. (Phần ghép clip Live vốn đã chạy sau ~1,9 s kể từ lúc bấm.)
+- Bảng hiệu năng thêm "lệnh chụp N ms" (thời gian lệnh chụp Live chặn luồng giao diện) để xác định khung đơ lúc bấm chụp 13 MP đến từ app hay từ phần cứng.
+
 ## 0212.26 — 02/12/2026
 - **Flash cho ảnh Live** (trước đây không hoạt động): nhánh chụp Live thoát sớm, không bao giờ tới logic flash. Nay Live dùng cùng chuỗi đo sáng như ảnh thường nhưng giữ đèn sáng liên tục:
   bật đèn 1,5 s (AF/WB/ISO/tốc độ hội tụ) → khoá AE/AWB/AF → chụp Live (đèn vẫn sáng) → giữ đèn thêm ~1,9 s tới hết phần sau của clip → tắt đèn, nhả khoá.
