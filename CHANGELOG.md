@@ -1,6 +1,14 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0212.26.3 — 02/12/2026
+- **Ổn định video Live Photo và video quay trên máy** (`src/vstab.rs`), dùng lại thuật toán của plugin CSar Stab (`stab-plugin/src/stab.rs`: ước lượng dịch chuyển toàn cục theo kim tự tháp SAD, dịch + phóng khung song tuyến) nhúng thẳng vào app chính — không cần plugin đang chạy.
+  - Khác bản phát trực tiếp: biết trước cả clip nên làm mượt đường đi camera hai chiều (lọc Gauss ~0,25 s, không nhân quả) → không bị trễ hội tụ ở các khung đầu.
+  - Quy trình MP4 → MP4: giải mã (lượt 1: ước lượng chuyển động) → làm mượt → giải mã lần 2 + dịch/phóng + mã hóa lại → ghép cùng track âm thanh gốc (sao chép mẫu, không mã hóa lại). Mốc thời gian từng khung giữ nguyên nên ảnh chính vẫn ở đúng giữa clip.
+  - Cài đặt: "Ổn định video ảnh Live (trên máy)" (tự động sau khi chụp, ghép lại Live Photo), "Ổn định video quay (trên máy)", nút "Ổn định ảnh Live đã chụp…" (nhập lại ảnh Live trong DCIM/Csan → tách video → ổn định → ghép → xuất `<tên>_stab.jpg`, tệp gốc giữ nguyên). "Tỉ lệ khung ổn định %" quyết định mức phóng để giấu viền.
+  - Mọi lỗi → giữ nguyên clip/video gốc. Chạy ở luồng nền ưu tiên thấp.
+  - `motion::split_motion_photo` tách Live Photo (OPlus VideoLength, Google Item:Length/MicroVideoOffset, hoặc tìm hộp `ftyp`).
+
 ## 0212.26.2 — 02/12/2026
 - **Gỡ "Chất lượng xem trước" thích ứng** (bản trước): hạ độ phân giải xem trước không hết lag nên đưa xem trước về bình thường (luôn đầy đủ), bỏ cài đặt tương ứng.
 - **Lag lúc vừa mở app (lần đầu nặng, các lần sau nhẹ hơn)**: camera được mở ngay trên luồng giao diện nên mọi thứ đứng hình suốt lúc HAL camera, bộ mã hóa Live và âm thanh khởi tạo (lần đầu nguội mất lâu nhất). Nay mở camera trên luồng nền; giao diện vẫn chạy trong lúc mở. Đổi cấu hình giữa chừng thì bỏ camera vừa mở và mở lại; đổi camera trước/sau trong lúc đang mở bị bỏ qua.

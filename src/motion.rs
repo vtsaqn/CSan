@@ -123,3 +123,53 @@ pub fn build_motion_photo(jpeg: &[u8], video: &[u8], pre_us: i64) -> Result<Vec<
     fin.extend_from_slice(video);
     Ok(fin)
 }
+
+fn find_sub(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
+    if n.is_empty() || h.len() < n.len() || from > h.len() - n.len() {
+        return None;
+    }
+    (from..=h.len() - n.len()).find(|&i| &h[i..i + n.len()] == n)
+}
+
+/// Số nguyên ngay sau `key` (ví dụ `OLP:VideoLength="`), tìm trong [from, to).
+fn num_after(h: &[u8], key: &[u8], from: usize, to: usize) -> Option<i64> {
+    let to = to.min(h.len());
+    let i = find_sub(&h[..to], key, from)? + key.len();
+    let mut j = i;
+    while j < to && (h[j].is_ascii_digit() || (j == i && h[j] == b'-')) {
+        j += 1;
+    }
+    std::str::from_utf8(&h[i..j]).ok()?.parse::<i64>().ok()
+}
+
+/// Ảnh động (Motion Photo / Live) -> (JPEG không kèm video, MP4, mốc µs của ảnh chính trong video).
+/// Video nằm cuối tệp; độ dài lấy từ XMP (OPlus VideoLength, Google Item:Length hoặc MicroVideoOffset), không có thì tìm hộp `ftyp`.
+pub fn split_motion_photo(b: &[u8]) -> Result<(Vec<u8>, Vec<u8>, i64), String> {
+    if b.len() < 16 || b[0] != 0xff || b[1] != 0xd8 {
+        return Err("Không phải tệp JPEG".to_string());
+    }
+    let head = (b.len()).min(1 << 20);
+    let mut vs: Option<i64> = num_after(b, b"OLP:VideoLength=\"", 0, head);
+    if vs.is_none() {
+        if let Some(i) = find_sub(&b[..head], b"Item:Semantic=\"MotionPhoto\"", 0) {
+            vs = num_after(b, b"Item:Length=\"", i, (i + 400).min(head));
+        }
+    }
+    if vs.is_none() {
+        vs = num_after(b, b"GCamera:MicroVideoOffset=\"", 0, head);
+    }
+    let pre = num_after(b, b"GCamera:MotionPhotoPresentationTimestampUs=\"", 0, head)
+        .or_else(|| num_after(b, b"GCamera:MicroVideoPresentationTimestampUs=\"", 0, head))
+        .unwrap_or(0);
+    let mut start: Option<usize> = match vs {
+        Some(n) if n > 0 && (n as usize) < b.len() => Some(b.len() - n as usize),
+        _ => None,
+    };
+    let ok = |s: usize| s + 8 <= b.len() && &b[s + 4..s + 8] == b"ftyp";
+    if !start.map(|s| ok(s)).unwrap_or(false) {
+        // dự phòng: hộp ftyp cuối cùng trong tệp (4 byte trước đó là kích thước hộp)
+        start = (4..b.len().saturating_sub(8)).rev().find(|&i| &b[i..i + 4] == b"ftyp").map(|i| i - 4);
+    }
+    let s = start.filter(|&s| ok(s)).ok_or_else(|| "Tệp không có video Live Photo".to_string())?;
+    Ok((b[..s].to_vec(), b[s..].to_vec(), pre))
+}

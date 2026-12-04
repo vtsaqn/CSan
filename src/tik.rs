@@ -11,7 +11,7 @@ struct Aac {
     fmt: *mut AMediaFormat,
 }
 
-unsafe fn mime_of(f: *const AMediaFormat) -> String {
+pub(crate) unsafe fn mime_of(f: *const AMediaFormat) -> String {
     let mut p: *const std::ffi::c_char = std::ptr::null();
     if AMediaFormat_getString(f, cs("mime").as_ptr(), &mut p) && !p.is_null() {
         return std::ffi::CStr::from_ptr(p).to_string_lossy().to_string();
@@ -19,7 +19,7 @@ unsafe fn mime_of(f: *const AMediaFormat) -> String {
     String::new()
 }
 
-unsafe fn open_extractor(path: &Path, prefix: &str) -> Result<(*mut AMediaExtractor, usize, *mut AMediaFormat, std::fs::File), String> {
+pub(crate) unsafe fn open_extractor(path: &Path, prefix: &str) -> Result<(*mut AMediaExtractor, usize, *mut AMediaFormat, std::fs::File), String> {
     // mở bằng file descriptor (đường dẫn trong Android/data thường không mở được bằng setDataSource)
     let file = std::fs::File::open(path).map_err(|e| format!("Không mở được {}: {}", path.display(), e))?;
     let len = file.metadata().map(|m| m.len() as i64).unwrap_or(0);

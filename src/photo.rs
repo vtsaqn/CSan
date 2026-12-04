@@ -1,7 +1,7 @@
 //! Lưu ảnh: JPEG / PNG / WebP / HEIC, AI khử nhiễu/nhòe chạy trên máy, ghép HDR, ảnh động (Live).
 use crate::cfg::Cfg;
 use crate::exif::{self, Meta};
-use crate::{burst, hdr, heic, motion, nafnet, server};
+use crate::{burst, hdr, heic, motion, nafnet, server, vstab};
 use image::{ImageFormat, RgbImage};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -171,7 +171,21 @@ pub fn save_live(cfg: &Cfg, dir: &Path, jpeg: Vec<u8>, clip: Option<(Vec<u8>, f3
     let _ = std::fs::create_dir_all(dir);
     let p = dir.join(format!("LIVE_{}.jpg", stamp()));
     if let Some((mut vid, fps, pre_us)) = clip {
-        if cfg.boolean("stabsrv", false) && !cfg.str("stabsrv_url", "").trim().is_empty() {
+        // Ổn định video Live trên máy (thuật toán của plugin CSar Stab, làm mượt hai chiều); mốc thời gian khung giữ nguyên
+        // nên vị trí ảnh chính trong clip không đổi. Lỗi → giữ clip gốc.
+        let mut stabilized = false;
+        if cfg.boolean("lstab", false) {
+            let o = vstab::Opts { strength: 1.0, crop: (cfg.int("stabscale", 95) as f32 / 100.0).clamp(0.7, 1.0), orient: rot };
+            let tmp = cfg.path.parent().map(|p| p.join("tmp")).unwrap_or_else(|| PathBuf::from("tmp"));
+            match vstab::stabilize_bytes(&vid, &tmp, &o, prog) {
+                Ok(b) => {
+                    vid = b;
+                    stabilized = true;
+                }
+                Err(e) => prog(&format!("Ổn định Live lỗi, giữ clip gốc: {}", e), -1),
+            }
+        }
+        if !stabilized && cfg.boolean("stabsrv", false) && !cfg.str("stabsrv_url", "").trim().is_empty() {
             match server::stab_process(cfg, &vid, fps, prog) {
                 Ok(b) => vid = b,
                 Err(e) => prog(&format!("Ổn định Live lỗi: {}", e), -1),

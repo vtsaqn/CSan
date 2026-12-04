@@ -16,6 +16,7 @@ mod server;
 mod stream;
 mod tik;
 mod video;
+mod vstab;
 
 use android_activity::AndroidApp;
 use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -85,6 +86,8 @@ struct Set {
     stab: bool,
     stabscale: i32,
     stabext: bool,
+    lstab: bool,
+    vloc: bool,
     flash: i32,
     tm: i32,
     iqh: i32,
@@ -138,6 +141,8 @@ impl Set {
             stab: c.boolean("stabsrv", false),
             stabscale: c.int("stabscale", 95) as i32,
             stabext: c.boolean("stabext", true),
+            lstab: c.boolean("lstab", false),
+            vloc: c.boolean("vloc", false),
             flash: c.int("flash", 0) as i32,
             tm: c.int("tm", 0) as i32,
             iqh: c.int("iqh", 70) as i32,
@@ -191,6 +196,8 @@ impl Set {
         c.set("stabsrv", b(self.stab));
         c.set("stabscale", self.stabscale.to_string());
         c.set("stabext", b(self.stabext));
+        c.set("lstab", b(self.lstab));
+        c.set("vloc", b(self.vloc));
         c.set("flash", self.flash.to_string());
         c.set("tm", self.tm.to_string());
         c.set("iqh", self.iqh.to_string());
@@ -248,6 +255,25 @@ enum FlashSeq {
 }
 const TIKD: [i64; 3] = [15, 30, 60];
 const SPD: [f32; 5] = [3.0, 2.0, 1.0, 0.5, 0.25];
+
+/// Ảnh Live đã xuất ra thư viện (DCIM/Csan), mới nhất trước. Android hạn chế đọc: chỉ thấy tệp do chính app tạo.
+fn list_live_files() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = match std::fs::read_dir("/storage/emulated/0/DCIM/Csan") {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().map(|n| n.to_string_lossy().starts_with("LIVE_")).unwrap_or(false)
+                    && p.extension().map(|x| x.eq_ignore_ascii_case("jpg")).unwrap_or(false)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    v.sort();
+    v.reverse();
+    v.truncate(40);
+    v
+}
 
 fn base_name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
@@ -361,6 +387,9 @@ struct App {
     music_msg: String,
     filter: String,
     sel: Option<media::Track>,
+    /// cửa sổ "Ổn định Live Photo đã chụp" và danh sách tệp trong DCIM/Csan
+    lsw_open: bool,
+    lsw_files: Vec<PathBuf>,
     tik_start_ms: i64,
     tik_seg_ms: i64,
     player: Option<media::Player>,
@@ -439,6 +468,8 @@ impl App {
             music_msg: String::new(),
             filter: String::new(),
             sel: None,
+            lsw_open: false,
+            lsw_files: Vec::new(),
             tik_start_ms: 0,
             tik_seg_ms: 15000,
             player: None,
@@ -703,6 +734,104 @@ impl App {
                 }
             };
             publish_and_report(jv, &path, "video", &set);
+        });
+    }
+
+    /// Ổn định video vừa quay ngay trên máy (thuật toán của plugin CSar Stab), xuất ra <tên>_stab.mp4.
+    fn spawn_vstab(&self, path: PathBuf) {
+        let jv = export::Jvm::from_app(&self.droid);
+        let cfg = self.cfg.clone();
+        let st = self.status.clone();
+        let orient = self.cam.as_ref().map(|c| c.info.sensor_ori).unwrap_or(90);
+        std::thread::spawn(move || {
+            lower_priority();
+            let set = |m: &str| {
+                if let Ok(mut g) = st.lock() {
+                    *g = m.to_string();
+                }
+            };
+            let mut prog = |m: &str, p: i32| {
+                if p >= 0 {
+                    set(&format!("{} {}%", m, p));
+                } else {
+                    set(m);
+                }
+            };
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let dst = path.with_file_name(format!("{}_stab.mp4", stem));
+            let o = vstab::Opts { strength: 1.0, crop: (cfg.int("stabscale", 95) as f32 / 100.0).clamp(0.7, 1.0), orient };
+            match vstab::stabilize_file(&path, &dst, &o, &mut prog) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    publish_and_report(jv, &dst, "video ổn định", &set);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dst);
+                    set(&format!("Ổn định video lỗi, giữ video gốc: {}", e));
+                    publish_and_report(jv, &path, "video gốc", &set);
+                }
+            }
+        });
+    }
+
+    /// Nhập lại một ảnh Live đã chụp: tách video, ổn định, ghép lại thành Live Photo mới (<tên>_stab.jpg).
+    fn spawn_lstab_file(&self, path: PathBuf) {
+        let jv = export::Jvm::from_app(&self.droid);
+        let cfg = self.cfg.clone();
+        let dir = self.dir.clone();
+        let st = self.status.clone();
+        let orient = self.cam.as_ref().map(|c| c.info.sensor_ori).unwrap_or(90);
+        std::thread::spawn(move || {
+            lower_priority();
+            let set = |m: &str| {
+                if let Ok(mut g) = st.lock() {
+                    *g = m.to_string();
+                }
+            };
+            let mut prog = |m: &str, p: i32| {
+                if p >= 0 {
+                    set(&format!("{} {}%", m, p));
+                } else {
+                    set(m);
+                }
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    set(&format!("Đọc ảnh Live lỗi: {}", e));
+                    return;
+                }
+            };
+            let (jpeg, mp4, pre_us) = match motion::split_motion_photo(&bytes) {
+                Ok(t) => t,
+                Err(e) => {
+                    set(&format!("Không tách được video: {}", e));
+                    return;
+                }
+            };
+            let o = vstab::Opts { strength: 1.0, crop: (cfg.int("stabscale", 95) as f32 / 100.0).clamp(0.7, 1.0), orient };
+            let tmp = cfg.path.parent().map(|p| p.join("tmp")).unwrap_or_else(|| PathBuf::from("tmp"));
+            let vid = match vstab::stabilize_bytes(&mp4, &tmp, &o, &mut prog) {
+                Ok(v) => v,
+                Err(e) => {
+                    set(&format!("Ổn định Live lỗi: {}", e));
+                    return;
+                }
+            };
+            let merged = match motion::build_motion_photo(&jpeg, &vid, pre_us) {
+                Ok(m) => m,
+                Err(e) => {
+                    set(&format!("Ghép Live lỗi: {}", e));
+                    return;
+                }
+            };
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let _ = std::fs::create_dir_all(&dir);
+            let out = dir.join(format!("{}_stab.jpg", stem));
+            match std::fs::write(&out, merged) {
+                Ok(_) => publish_and_report(jv, &out, "ảnh Live ổn định", &set),
+                Err(e) => set(&format!("Ghi ảnh Live lỗi: {}", e)),
+            }
         });
     }
 
@@ -1236,6 +1365,8 @@ impl App {
                     self.tik_limit = None;
                     if let Some(job) = self.tik_job.take() {
                         self.spawn_tik(p, job);
+                    } else if self.s.vloc {
+                        self.spawn_vstab(p);
                     } else if self.s.stab && !self.s.url.trim().is_empty() {
                         self.spawn_stab(p);
                     } else {
@@ -1922,6 +2053,13 @@ impl eframe::App for App {
             s_changed |= combo(ui, "Chống rung", &mut self.s.eis, &["Tắt", "EIS", "EIS nâng cao", "OIS"]);
             s_changed |= combo(ui, "Thiếu sáng", &mut self.s.vlow, &["Giữ 30 fps", "Cho giảm fps"]);
             s_changed |= ui.checkbox(&mut self.s.audio, "Ghi âm thanh (mic chính của máy)").changed();
+            s_changed |= ui.checkbox(&mut self.s.lstab, "Ổn định video ảnh Live (trên máy)").changed();
+            s_changed |= ui.checkbox(&mut self.s.vloc, "Ổn định video quay (trên máy)").changed();
+            if ui.button("Ổn định ảnh Live đã chụp…").clicked() {
+                self.lsw_files = list_live_files();
+                self.lsw_open = true;
+            }
+            ui.label("Dùng thuật toán của plugin CSar Stab; \"Tỉ lệ khung ổn định %\" bên dưới quyết định mức phóng để giấu viền. Mất vài chục giây mỗi ảnh Live, chạy nền.");
             s_changed |= ui.checkbox(&mut self.s.stab, "Ổn định video qua server").changed();
             s_changed |= ui.add(egui::Slider::new(&mut self.s.stabscale, 70..=100).text("Tỉ lệ khung ổn định %")).changed();
             s_changed |= ui.checkbox(&mut self.s.stabext, "Mở rộng viền").changed();
@@ -1997,6 +2135,31 @@ impl eframe::App for App {
             ui.small(format!("Thư mục ảnh/video + config: {}", self.dir.display()));
         });
         self.settings_open = open;
+
+        // cửa sổ nhập lại ảnh Live đã chụp: tách video, ổn định, ghép lại thành Live Photo mới
+        let mut lo = self.lsw_open;
+        let mut pick_live: Option<PathBuf> = None;
+        egui::Window::new("Ổn định ảnh Live đã chụp").open(&mut lo).show(ctx, |ui| {
+            ui.label("Chọn ảnh Live trong DCIM/Csan: video bên trong được ổn định rồi ghép lại thành Live Photo mới (tệp gốc giữ nguyên).");
+            if ui.button("Làm mới danh sách").clicked() {
+                self.lsw_files = list_live_files();
+            }
+            if self.lsw_files.is_empty() {
+                ui.label("Không thấy ảnh Live nào (hoặc Android không cho app đọc thư mục DCIM/Csan).");
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for p in self.lsw_files.iter() {
+                    if ui.button(base_name(p)).clicked() {
+                        pick_live = Some(p.clone());
+                    }
+                }
+            });
+        });
+        self.lsw_open = lo;
+        if let Some(p) = pick_live {
+            self.lsw_open = false;
+            self.spawn_lstab_file(p);
+        }
 
         if s_changed || reopen {
             self.save_cfg();
