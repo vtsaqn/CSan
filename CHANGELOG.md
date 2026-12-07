@@ -1,6 +1,15 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0612.26 — 06/12/2026
+- **Chụp thêm ảnh RAW (DNG)** (Cài đặt → Ảnh → "Chụp thêm ảnh RAW (DNG) — chế độ Ảnh"; đổi cài đặt này sẽ mở lại camera):
+  - Thêm luồng RAW_SENSOR (RAW16) vào phiên camera chế độ Ảnh. Một lần bấm chụp một yêu cầu duy nhất lấy JPEG + RAW cùng một lần phơi sáng; JPEG lưu như thường, RAW ghi thêm `IMG_<mốc>.dng` cùng tên gốc với JPEG.
+  - NDK không có `DngCreator` nên tự dựng DNG (`src/dng.rs`): TIFF một IFD, CFA 16 bit không nén, mức đen/trắng, ma trận màu (ColorMatrix1/CameraCalibration1/ForwardMatrix1), cân bằng trắng lúc chụp (AsShotNeutral), hướng ảnh, hãng/mẫu máy. Thiếu thông tin thì dùng giá trị mặc định (ma trận sRGB D65, trắng 1,1,1).
+  - Máy không hỗ trợ RAW hoặc không cho ghép RAW cùng xem trước + JPEG: tự bỏ luồng RAW và mở lại phiên, vẫn chụp JPEG bình thường; Cài đặt hiện trạng thái.
+  - Chỉ chế độ Ảnh thường (kể cả có flash). HDR, gộp loạt, Live, video không tạo RAW. AI NAFNet không áp dụng cho RAW.
+  - Chưa có: ảnh xem trước nhúng trong DNG, bản đồ bóng mờ ống kính (GainMap), vùng hoạt động (ActiveArea), hồ sơ nhiễu.
+  - Xuất qua MediaStore với `image/x-adobe-dng`.
+
 ## 0212.26.3 — 02/12/2026
 - **Ổn định video Live Photo và video quay trên máy** (`src/vstab.rs`), dùng lại thuật toán của plugin CSar Stab (`stab-plugin/src/stab.rs`: ước lượng dịch chuyển toàn cục theo kim tự tháp SAD, dịch + phóng khung song tuyến) nhúng thẳng vào app chính — không cần plugin đang chạy.
   - Khác bản phát trực tiếp: biết trước cả clip nên làm mượt đường đi camera hai chiều (lọc Gauss ~0,25 s, không nhân quả) → không bị trễ hội tụ ở các khung đầu.

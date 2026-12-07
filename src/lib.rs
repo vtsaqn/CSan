@@ -3,6 +3,7 @@ mod cfg;
 mod exif;
 mod export;
 mod burst;
+mod dng;
 mod nafnet;
 mod hdr;
 mod heic;
@@ -98,6 +99,7 @@ struct Set {
     prot: i32,
     exif: bool,
     pres: i32,
+    raw: bool,
     sturl: String,
     stkey: String,
     stc: i32,
@@ -153,6 +155,7 @@ impl Set {
             prot: c.int("prot", 0) as i32,
             exif: c.boolean("exif", true),
             pres: c.int("pres", 0) as i32,
+            raw: c.boolean("raw", false),
             sturl: c.str("sturl", ""),
             stkey: c.str("stkey", ""),
             stc: c.int("stc", 0) as i32,
@@ -208,6 +211,7 @@ impl Set {
         c.set("prot", self.prot.to_string());
         c.set("exif", b(self.exif));
         c.set("pres", self.pres.to_string());
+        c.set("raw", b(self.raw));
         c.set("sturl", self.sturl.trim().to_string());
         c.set("stkey", self.stkey.trim().to_string());
         c.set("stc", self.stc.to_string());
@@ -359,6 +363,9 @@ struct App {
     perf_frames: u32,
     perf_upd_us: u64,
     perf_seq: u64,
+    /// mốc tên gốc của các lần chụp JPEG+RAW chưa lưu (JPEG và DNG lấy riêng hai hàng để trùng tên)
+    stamp_jpg: std::cell::RefCell<std::collections::VecDeque<u128>>,
+    stamp_dng: std::cell::RefCell<std::collections::VecDeque<u128>>,
     flash_live: bool,
     flash_seq: Option<FlashSeq>,
     user_torch: bool,
@@ -441,6 +448,8 @@ impl App {
             perf_frames: 0,
             perf_upd_us: 0,
             perf_seq: 0,
+            stamp_jpg: Default::default(),
+            stamp_dng: Default::default(),
             flash_live: false,
             flash_seq: None,
             user_torch: false,
@@ -529,6 +538,7 @@ impl App {
             compat: self.compat,
             rot_extra: self.s.prot.clamp(0, 3) * 90,
             pres: self.s.pres.clamp(0, 3) as u8,
+            raw: self.s.raw && self.mode == 0 && !self.compat,
             stream: if self.mode == 4 {
                 Some(cam::StreamOpts {
                     res: self.s.stres,
@@ -578,9 +588,79 @@ impl App {
         })
     }
 
+    /// Chụp một ảnh: JPEG, hoặc JPEG + RAW (cùng một lần phơi sáng) khi bật RAW và máy cho phép.
+    fn photo_shoot(&self) -> Result<(), String> {
+        match &self.cam {
+            Some(c) => {
+                if self.s.raw && c.raw_ok {
+                    let r = c.shoot_raw();
+                    if r.is_ok() {
+                        let st = photo::stamp();
+                        for q in [&self.stamp_jpg, &self.stamp_dng] {
+                            let mut g = q.borrow_mut();
+                            g.push_back(st);
+                            while g.len() > 3 {
+                                g.pop_front();
+                            }
+                        }
+                    }
+                    r
+                } else {
+                    c.shoot()
+                }
+            }
+            None => Err("Camera chưa mở".to_string()),
+        }
+    }
+
+    /// Ghi khung RAW thành tệp DNG (luồng nền, ưu tiên thấp) rồi xuất ra thư viện.
+    fn spawn_dng(&self, f: cam::RawFrame, m: cam::RawMeta) {
+        let sti = match &self.cam {
+            Some(c) => c.dng.clone(),
+            None => cam::DngStatic::default(),
+        };
+        let orient = self.cam.as_ref().map(|c| c.info.sensor_ori).unwrap_or(90);
+        let jv = export::Jvm::from_app(&self.droid);
+        let dir = self.dir.clone();
+        let st = self.status.clone();
+        let fixed = self.stamp_dng.borrow_mut().pop_front();
+        std::thread::spawn(move || {
+            lower_priority();
+            let set = |m: &str| {
+                if let Ok(mut g) = st.lock() {
+                    *g = m.to_string();
+                }
+            };
+            let (make, model) = dng::device_names();
+            let d = dng::DngIn {
+                w: f.w,
+                h: f.h,
+                data: &f.data,
+                cfa: sti.cfa,
+                white: sti.white,
+                black: sti.black,
+                ill1: sti.ill1,
+                color1: &sti.color1,
+                cal1: &sti.cal1,
+                fwd1: &sti.fwd1,
+                neutral: &m.neutral,
+                make: &make,
+                model: &model,
+                orientation_deg: orient,
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            let out = dir.join(format!("IMG_{}.dng", fixed.unwrap_or_else(photo::stamp)));
+            match dng::write(&out, &d) {
+                Ok(_) => publish_and_report(jv, &out, "ảnh RAW", &set),
+                Err(e) => set(&format!("Ghi RAW lỗi: {}", e)),
+            }
+        });
+    }
+
     /// kind: 0 = ảnh đơn, 1 = HDR (3 ảnh), 2 = gộp loạt
     fn spawn_save(&self, jpegs: Vec<Vec<u8>>, kind: u8) {
         let src = self.meta_src();
+        let fixed_stamp = if kind == 0 { self.stamp_jpg.borrow_mut().pop_front() } else { None };
         let nmeta = match kind {
             1 => 3,
             2 => jpegs.len(),
@@ -593,6 +673,7 @@ impl App {
         let rot = self.cam.as_ref().map(|c| c.info.sensor_ori).unwrap_or(90);
         std::thread::spawn(move || {
             lower_priority();
+            photo::set_fixed_stamp(fixed_stamp);
             // xử lý nặng (AI/ghép) để lùi lại ~1,5 s sau lúc bấm chụp, tránh tranh tài nguyên với lúc camera đang bận nhất
             if cfg.int("ai", 0) > 0 {
                 std::thread::sleep(Duration::from_millis(1500));
@@ -883,6 +964,26 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // RAW: ghép khung RAW với siêu dữ liệu kết quả chụp rồi ghi DNG ở luồng nền
+        let mut raw_jobs: Vec<(cam::RawFrame, cam::RawMeta)> = Vec::new();
+        if let Some(c) = &self.cam {
+            if let (Ok(mut r), Ok(mut m)) = (c.sh.raws.lock(), c.sh.raw_metas.lock()) {
+                while !r.is_empty() && !m.is_empty() {
+                    raw_jobs.push((r.remove(0), m.remove(0)));
+                }
+                // kết quả chụp không về sau 3 s thì ghi với cân bằng trắng mặc định thay vì bỏ khung
+                while !r.is_empty() && r[0].t.elapsed() > Duration::from_secs(3) {
+                    raw_jobs.push((r.remove(0), cam::RawMeta::default()));
+                }
+                // siêu dữ liệu mồ côi (khung RAW bị mất) không giữ lại để khỏi lệch cặp về sau
+                while m.len() > 2 {
+                    m.remove(0);
+                }
+            }
+        }
+        for (f, m) in raw_jobs {
+            self.spawn_dng(f, m);
+        }
         if self.s.perf && self.perf_t.elapsed() >= Duration::from_secs(1) {
             let dt = self.perf_t.elapsed().as_secs_f32().max(0.001);
             let (cam_fps, conv_ms) = match &self.cam {
@@ -985,7 +1086,7 @@ impl App {
                         c.ctl.torch = true;
                         let _ = c.apply();
                     }
-                    let r = self.cam.as_ref().map(|c| c.shoot());
+                    let r = Some(self.photo_shoot());
                     if let Some(Err(e)) = r {
                         self.set_status(&e);
                     }
@@ -1250,7 +1351,7 @@ impl App {
             self.set_status("Flash: bật đèn để đo sáng và lấy nét, giữ yên máy…");
             return;
         }
-        let r = self.cam.as_ref().map(|c| c.shoot());
+        let r = Some(self.photo_shoot());
         match r {
             Some(Ok(_)) => self.set_status("Đang chụp..."),
             Some(Err(e)) => self.set_status(&e),
@@ -2033,6 +2134,16 @@ impl eframe::App for App {
                     .max_by_key(|s| s.0 as i64 * s.1 as i64);
                 if let Some(b) = best {
                     ui.small(format!("Lớn nhất máy báo cho tỉ lệ này: {}x{} ({:.1} MP)", b.0, b.1, mp(*b)));
+                }
+            }
+            reopen |= ui.checkbox(&mut self.s.raw, "Chụp thêm ảnh RAW (DNG) — chế độ Ảnh").changed();
+            if self.s.raw {
+                if let Some(c) = &self.cam {
+                    ui.small(if c.raw_ok {
+                        "RAW: đang bật, mỗi ảnh lưu thêm một tệp .dng cùng tên"
+                    } else {
+                        "RAW: máy không hỗ trợ hoặc không cho ghép luồng RAW (vẫn chụp JPEG bình thường)"
+                    });
                 }
             }
             s_changed |= combo(ui, "HDR", &mut self.s.hdr, &["Tắt", "Tự động", "Bật"]);

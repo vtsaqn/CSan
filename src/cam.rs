@@ -76,6 +76,7 @@ extern "C" {
     fn ACameraOutputTarget_free(t: *mut ACameraOutputTarget);
     fn ACaptureSessionOutputContainer_create(out: *mut *mut ACaptureSessionOutputContainer) -> c_int;
     fn ACaptureSessionOutputContainer_add(c: *mut ACaptureSessionOutputContainer, o: *const ACaptureSessionOutput) -> c_int;
+    fn ACaptureSessionOutputContainer_remove(c: *mut ACaptureSessionOutputContainer, o: *const ACaptureSessionOutput) -> c_int;
     fn ACaptureSessionOutputContainer_free(c: *mut ACaptureSessionOutputContainer);
     fn ACaptureSessionOutput_create(w: *mut ANativeWindow, out: *mut *mut ACaptureSessionOutput) -> c_int;
     fn ACaptureSessionOutput_free(o: *mut ACaptureSessionOutput);
@@ -113,6 +114,8 @@ extern "C" {
     fn AImageReader_acquireNextImage(r: *mut AImageReader, out: *mut *mut AImage) -> c_int;
     fn AImage_delete(i: *mut AImage);
     fn AImage_getTimestamp(i: *const AImage, out: *mut i64) -> c_int;
+    fn AImage_getWidth(i: *const AImage, out: *mut i32) -> c_int;
+    fn AImage_getHeight(i: *const AImage, out: *mut i32) -> c_int;
     fn AImage_getPlaneData(i: *const AImage, idx: c_int, data: *mut *mut u8, len: *mut c_int) -> c_int;
     fn AImage_getPlaneRowStride(i: *const AImage, idx: c_int, out: *mut c_int) -> c_int;
     fn AImage_getPlanePixelStride(i: *const AImage, idx: c_int, out: *mut c_int) -> c_int;
@@ -158,6 +161,50 @@ const T_FLASH_STATE: u32 = 262149;
 const FMT_YUV: i32 = 0x23;
 const FMT_JPEG: i32 = 0x100;
 const FMT_PRIVATE: i32 = 0x22;
+/// ImageFormat.RAW_SENSOR (RAW16, mẫu 10–14 bit trong ô 16 bit little-endian)
+const FMT_RAW: i32 = 0x20;
+// Thẻ đặc tính/kết quả dùng cho DNG (số theo NdkCameraMetadataTags.h; sai số thì rơi về giá trị mặc định, xem DngStatic)
+const T_SINFO_CFA: u32 = 983042; // SENSOR_INFO_COLOR_FILTER_ARRANGEMENT
+const T_SINFO_WHITE: u32 = 983047; // SENSOR_INFO_WHITE_LEVEL
+const T_S_REF_ILLUM1: u32 = 917507; // SENSOR_REFERENCE_ILLUMINANT1
+const T_S_CAL1: u32 = 917509; // SENSOR_CALIBRATION_TRANSFORM1
+const T_S_COLOR1: u32 = 917511; // SENSOR_COLOR_TRANSFORM1
+const T_S_FWD1: u32 = 917513; // SENSOR_FORWARD_MATRIX1
+const T_S_BLACK: u32 = 917516; // SENSOR_BLACK_LEVEL_PATTERN
+const T_S_NEUTRAL: u32 = 917522; // SENSOR_NEUTRAL_COLOR_POINT (kết quả chụp)
+
+// ---------- RAW / DNG ----------
+/// Khung RAW_SENSOR đã bỏ đệm cuối hàng: w*h mẫu 16 bit little-endian.
+pub struct RawFrame {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+    pub t: Instant,
+}
+
+/// Siêu dữ liệu riêng của từng lần chụp RAW (từ kết quả chụp).
+#[derive(Clone, Default)]
+pub struct RawMeta {
+    pub neutral: Vec<f64>,
+}
+
+/// Siêu dữ liệu cố định của cảm biến (từ đặc tính camera) để ghi DNG.
+#[derive(Clone)]
+pub struct DngStatic {
+    pub cfa: i32,
+    pub white: i32,
+    pub black: [i32; 4],
+    pub ill1: i32,
+    pub color1: Vec<f64>,
+    pub cal1: Vec<f64>,
+    pub fwd1: Vec<f64>,
+}
+
+impl Default for DngStatic {
+    fn default() -> DngStatic {
+        DngStatic { cfa: 0, white: 1023, black: [64; 4], ill1: 21, color1: Vec::new(), cal1: Vec::new(), fwd1: Vec::new() }
+    }
+}
 
 // ---------- dữ liệu dùng chung với luồng callback ----------
 #[derive(Default)]
@@ -217,6 +264,15 @@ unsafe extern "C" fn on_capture_done(ctx: *mut c_void, _s: *mut ACameraCaptureSe
             v.push(m);
         }
     }
+    // Ảnh RAW: lưu cân bằng trắng lúc chụp (AsShotNeutral) cho tệp DNG
+    if sh.raw_armed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| if v > 0 { Some(v - 1) } else { None }).is_ok() {
+        let neutral = read_rationals(md, T_S_NEUTRAL);
+        if let Ok(mut v) = sh.raw_metas.lock() {
+            if v.len() < 4 {
+                v.push(RawMeta { neutral });
+            }
+        }
+    }
     // Ảnh Live: gửi mốc thời gian cảm biến của ảnh chính cho luồng Live để cắt clip đối xứng quanh đúng khoảnh khắc chụp
     if sh.live_armed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| if v > 0 { Some(v - 1) } else { None }).is_ok() {
         if let (Some(ts), Ok(g)) = (read_i64(md, T_SENSOR_TIMESTAMP), sh.live_tx.lock()) {
@@ -239,6 +295,10 @@ pub struct Shared {
     /// đang chờ mốc thời gian cảm biến của ảnh Live vừa bấm chụp
     /// số lần chụp Live đã bấm mà chưa nhận mốc thời gian cảm biến (chụp liên tiếp có thể > 1)
     pub live_armed: AtomicU32,
+    /// khung RAW đã nhận (tối đa 2) và siêu dữ liệu kết quả chụp tương ứng; số lần chụp RAW chưa nhận kết quả
+    pub raws: Mutex<Vec<RawFrame>>,
+    pub raw_metas: Mutex<Vec<RawMeta>>,
+    pub raw_armed: AtomicU32,
     pub live_tx: Mutex<Option<std::sync::mpsc::Sender<i64>>>,
     /// thời gian chuyển một khung xem trước YUV→RGB (µs, trung bình trượt) — hiện ở bảng hiệu năng
     pub conv_us: AtomicU32,
@@ -559,6 +619,38 @@ unsafe extern "C" fn on_jpeg(ctx: *mut c_void, reader: *mut AImageReader) {
     }
 }
 
+unsafe extern "C" fn on_raw(ctx: *mut c_void, reader: *mut AImageReader) {
+    let sh = &*(ctx as *const Shared);
+    if sh.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    loop {
+        let mut img: *mut AImage = null_mut();
+        if AImageReader_acquireNextImage(reader, &mut img) != 0 || img.is_null() {
+            break;
+        }
+        let (mut w, mut h) = (0i32, 0i32);
+        AImage_getWidth(img, &mut w);
+        AImage_getHeight(img, &mut h);
+        if let Some((data, rs, ps)) = plane(img, 0) {
+            let (wu, hu) = (w.max(0) as usize, h.max(0) as usize);
+            if ps == 2 && wu > 0 && hu > 0 && rs >= wu * 2 && data.len() >= rs * (hu - 1) + wu * 2 {
+                let mut out: Vec<u8> = Vec::with_capacity(wu * hu * 2);
+                for y in 0..hu {
+                    out.extend_from_slice(&data[y * rs..y * rs + wu * 2]);
+                }
+                if let Ok(mut v) = sh.raws.lock() {
+                    if v.len() >= 2 {
+                        v.remove(0);
+                    }
+                    v.push(RawFrame { w: wu, h: hu, data: out, t: Instant::now() });
+                }
+            }
+        }
+        AImage_delete(img);
+    }
+}
+
 // ---------- thông tin / điều khiển ----------
 #[derive(Clone, Default)]
 pub struct Info {
@@ -607,6 +699,8 @@ pub struct OpenOpts {
     pub rot_extra: i32,
     pub live_audio: bool,
     pub pres: u8,
+    /// chụp thêm khung RAW (DNG) cùng với JPEG; chỉ chế độ Ảnh
+    pub raw: bool,
     pub stream: Option<StreamOpts>,
 }
 
@@ -656,6 +750,26 @@ unsafe fn read_f32(md: *mut ACameraMetadata, tag: u32) -> Option<f32> {
         return None;
     }
     Some(*(e.data as *const f32))
+}
+
+/// Thẻ kiểu RATIONAL (ACAMERA_TYPE_RATIONAL = 5): các cặp (tử, mẫu) int32 → số thực.
+unsafe fn read_rationals(md: *mut ACameraMetadata, tag: u32) -> Vec<f64> {
+    let mut e = ConstEntry { tag: 0, typ: 0, count: 0, data: std::ptr::null() };
+    if ACameraMetadata_getConstEntry(md, tag, &mut e) != 0 || e.data.is_null() || e.typ != 5 {
+        return Vec::new();
+    }
+    let p = e.data as *const i32;
+    (0..e.count as usize)
+        .map(|i| {
+            let n = *p.add(2 * i);
+            let d = *p.add(2 * i + 1);
+            if d == 0 {
+                0.0
+            } else {
+                n as f64 / d as f64
+            }
+        })
+        .collect()
 }
 
 fn pick_aspect(list: &[(i32, i32)], r: (i32, i32), max_area: i64) -> Option<(i32, i32)> {
@@ -751,6 +865,14 @@ pub struct Camera {
     pub jsize: (i32, i32),
     /// mọi kích thước JPEG máy báo (để hiện trong Cài đặt)
     pub jpg_sizes: Vec<(i32, i32)>,
+    /// đã thêm được luồng RAW vào phiên camera (máy hỗ trợ và cho ghép cùng xem trước + JPEG)
+    pub raw_ok: bool,
+    pub dng: DngStatic,
+    raw_size: (i32, i32),
+    rd_r: *mut AImageReader,
+    out_r: *mut ACaptureSessionOutput,
+    tgt_r: *mut ACameraOutputTarget,
+    lis_r: Box<ImgListener>,
     pub rec: Option<video::Recorder>,
     enc: Option<video::Encoder>,
     live: Option<video::Live>,
@@ -843,6 +965,8 @@ impl Camera {
             let mut yuv: Vec<(i32, i32)> = Vec::new();
             let mut jpg: Vec<(i32, i32)> = Vec::new();
             let mut prv: Vec<(i32, i32)> = Vec::new();
+            let mut rawv: Vec<(i32, i32)> = Vec::new();
+            let mut dng = DngStatic::default();
             let mut md: *mut ACameraMetadata = null_mut();
             if ACameraManager_getCameraCharacteristics(mgr, id.as_ptr(), &mut md) == 0 && !md.is_null() {
                 let a = read_i32s(md, T_ACTIVE_ARRAY);
@@ -873,11 +997,30 @@ impl Camera {
                         FMT_JPEG => jpg.push((c[1], c[2])),
                         FMT_YUV => yuv.push((c[1], c[2])),
                         FMT_PRIVATE => prv.push((c[1], c[2])),
+                        FMT_RAW => rawv.push((c[1], c[2])),
                         _ => {}
                     }
                 }
+                // siêu dữ liệu cho DNG; giá trị ngoài khoảng hợp lý thì giữ mặc định
+                dng.cfa = (read_u8(md, T_SINFO_CFA).unwrap_or(0) as i32).clamp(0, 3);
+                if let Some(w) = read_i32s(md, T_SINFO_WHITE).first().copied() {
+                    if (255..=65535).contains(&w) {
+                        dng.white = w;
+                    }
+                }
+                let bl = read_i32s(md, T_S_BLACK);
+                if bl.len() >= 4 && bl.iter().take(4).all(|v| *v >= 0 && *v < dng.white) {
+                    dng.black = [bl[0], bl[1], bl[2], bl[3]];
+                }
+                if let Some(v) = read_u8(md, T_S_REF_ILLUM1) {
+                    dng.ill1 = v as i32;
+                }
+                dng.color1 = read_rationals(md, T_S_COLOR1);
+                dng.cal1 = read_rationals(md, T_S_CAL1);
+                dng.fwd1 = read_rationals(md, T_S_FWD1);
                 ACameraMetadata_free(md);
             }
+            let raw_size = rawv.iter().copied().max_by_key(|s| s.0 as i64 * s.1 as i64).unwrap_or((0, 0));
             // hướng ảnh: cảm biến điện thoại dọc thường xoay 90° (sau) / 270° (trước); có thể chỉnh thêm trong Cài đặt
             info.sensor_ori = (info.sensor_ori + o.rot_extra).rem_euclid(360);
 
@@ -946,6 +1089,9 @@ impl Camera {
                 torch_shot: AtomicBool::new(false),
                 conv_us: AtomicU32::new(0),
                 live_armed: AtomicU32::new(0),
+                raws: Mutex::new(Vec::new()),
+                raw_metas: Mutex::new(Vec::new()),
+                raw_armed: AtomicU32::new(0),
                 live_tx: Mutex::new(None),
                 luma: AtomicU32::new(128),
                 dark_pm: AtomicU32::new(0),
@@ -970,6 +1116,13 @@ impl Camera {
                 vsize,
                 jsize,
                 jpg_sizes: jpg.clone(),
+                raw_ok: false,
+                dng,
+                raw_size,
+                rd_r: null_mut(),
+                out_r: null_mut(),
+                tgt_r: null_mut(),
+                lis_r: Box::new(ImgListener { context: ctxp, on_image_available: Some(on_raw) }),
                 rec: None,
                 enc: None,
                 live: None,
@@ -1018,6 +1171,7 @@ impl Camera {
             let mut win_x: *mut ANativeWindow = null_mut();
             let mut win_l: *mut ANativeWindow = null_mut();
             let mut win_st: *mut ANativeWindow = null_mut();
+            let mut win_r: *mut ANativeWindow = null_mut();
             if o.video {
                 let bitrate = o.vbr_kbps.max(1000) * 1000;
                 let enc = match video::Encoder::new(vsize.0, vsize.1, o.vfps, bitrate, o.vhevc) {
@@ -1040,6 +1194,12 @@ impl Camera {
                 AImageReader_getWindow(c.rd_j, &mut win_x);
                 if win_x.is_null() {
                     return Err("Không lấy được surface JPEG".into());
+                }
+                if o.raw && !o.live && !o.compat && c.raw_size.0 > 0 && c.raw_size.1 > 0 {
+                    if AImageReader_new(c.raw_size.0, c.raw_size.1, FMT_RAW, 2, &mut c.rd_r) == 0 && !c.rd_r.is_null() {
+                        AImageReader_setImageListener(c.rd_r, &mut *c.lis_r);
+                        AImageReader_getWindow(c.rd_r, &mut win_r);
+                    }
                 }
                 if o.live {
                     let lsz = pick_aspect(&prv, jsize, 2_400_000)
@@ -1118,6 +1278,12 @@ impl Camera {
                 ACaptureSessionOutput_create(win_x, &mut c.out_j);
                 ACaptureSessionOutputContainer_add(c.cont, c.out_j);
                 ACameraOutputTarget_create(win_x, &mut c.tgt_j);
+                if !win_r.is_null() {
+                    ACaptureSessionOutput_create(win_r, &mut c.out_r);
+                    ACaptureSessionOutputContainer_add(c.cont, c.out_r);
+                    ACameraOutputTarget_create(win_r, &mut c.tgt_r);
+                    c.raw_ok = true;
+                }
             }
             if o.stream.is_some() && !win_st.is_null() {
                 ACaptureSessionOutput_create(win_st, &mut c.out_s);
@@ -1129,7 +1295,18 @@ impl Camera {
                 ACaptureSessionOutputContainer_add(c.cont, c.out_v);
                 ACameraOutputTarget_create(win_l, &mut c.tgt_v);
             }
-            let st = ACameraDevice_createCaptureSession(c.dev, c.cont, &*c.sess_cb, &mut c.sess);
+            let mut st = ACameraDevice_createCaptureSession(c.dev, c.cont, &*c.sess_cb, &mut c.sess);
+            if (st != 0 || c.sess.is_null()) && c.raw_ok {
+                // máy không cho ghép luồng RAW cùng xem trước + JPEG: bỏ RAW rồi thử lại (vẫn chụp JPEG bình thường)
+                ACaptureSessionOutputContainer_remove(c.cont, c.out_r);
+                ACaptureSessionOutput_free(c.out_r);
+                c.out_r = null_mut();
+                ACameraOutputTarget_free(c.tgt_r);
+                c.tgt_r = null_mut();
+                c.raw_ok = false;
+                c.sess = null_mut();
+                st = ACameraDevice_createCaptureSession(c.dev, c.cont, &*c.sess_cb, &mut c.sess);
+            }
             if st != 0 || c.sess.is_null() {
                 return Err(format!("Tạo session lỗi (mã {})", st));
             }
@@ -1374,6 +1551,34 @@ impl Camera {
         }
     }
 
+    /// Chụp JPEG + RAW cùng một yêu cầu (một lần phơi sáng): JPEG về `shots`, RAW về `raws`, kết quả chụp về `raw_metas`.
+    pub fn shoot_raw(&self) -> Result<(), String> {
+        if self.video || self.tgt_j.is_null() || self.tgt_r.is_null() || !self.raw_ok {
+            return Err("RAW không khả dụng".into());
+        }
+        unsafe {
+            let mut req = self.make_req(TEMPLATE_STILL, true)?;
+            ACaptureRequest_addTarget(req, self.tgt_j);
+            ACaptureRequest_addTarget(req, self.tgt_r);
+            ACaptureRequest_setEntry_u8(req, T_JPEG_QUALITY, 1, &self.jpeg_q);
+            let o: i32 = self.info.sensor_ori;
+            ACaptureRequest_setEntry_i32(req, T_JPEG_ORIENTATION, 1, &o);
+            self.sh.torch_shot.store(self.ctl.torch && self.info.has_flash, Ordering::SeqCst);
+            if let Ok(mut v) = self.sh.metas.lock() {
+                v.clear();
+            }
+            self.sh.raw_armed.fetch_add(1, Ordering::SeqCst);
+            let mut cb = self.capture_cb();
+            let st = ACameraCaptureSession_capture(self.sess, &mut cb as *mut CaptureCb as *mut c_void, 1, &mut req, null_mut());
+            ACaptureRequest_free(req);
+            if st != 0 {
+                let _ = self.sh.raw_armed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| if v > 0 { Some(v - 1) } else { None });
+                return Err(format!("Chụp RAW lỗi (mã {})", st));
+            }
+            Ok(())
+        }
+    }
+
     pub fn burst_ok(&self) -> bool {
         !self.video && !self.tgt_j.is_null() && !self.sess.is_null()
     }
@@ -1568,12 +1773,12 @@ impl Drop for Camera {
             if !self.req_p.is_null() {
                 ACaptureRequest_free(self.req_p);
             }
-            for t in [self.tgt_p, self.tgt_j, self.tgt_v, self.tgt_s] {
+            for t in [self.tgt_p, self.tgt_j, self.tgt_v, self.tgt_s, self.tgt_r] {
                 if !t.is_null() {
                     ACameraOutputTarget_free(t);
                 }
             }
-            for o in [self.out_p, self.out_j, self.out_v, self.out_s] {
+            for o in [self.out_p, self.out_j, self.out_v, self.out_s, self.out_r] {
                 if !o.is_null() {
                     ACaptureSessionOutput_free(o);
                 }
@@ -1589,6 +1794,9 @@ impl Drop for Camera {
             }
             if !self.rd_s.is_null() {
                 AImageReader_delete(self.rd_s);
+            }
+            if !self.rd_r.is_null() {
+                AImageReader_delete(self.rd_r);
             }
             self.benc = None;
             self.srx = None;

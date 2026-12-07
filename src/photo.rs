@@ -7,8 +7,17 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn stamp() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+thread_local! {
+    /// mốc thời gian cố định cho các tệp lưu trong luồng này (để JPEG và DNG của cùng một lần chụp trùng tên gốc)
+    static FIXED_STAMP: std::cell::Cell<Option<u128>> = std::cell::Cell::new(None);
+}
+
+pub fn set_fixed_stamp(v: Option<u128>) {
+    FIXED_STAMP.with(|c| c.set(v));
+}
+
+pub fn stamp() -> u128 {
+    FIXED_STAMP.with(|c| c.get()).unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
 }
 
 fn rotate(img: RgbImage, rot: i32) -> RgbImage {

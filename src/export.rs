@@ -47,6 +47,7 @@ fn mime_of(ext: &str) -> (&'static str, bool) {
         "png" => ("image/png", false),
         "webp" => ("image/webp", false),
         "heic" => ("image/heic", false),
+        "dng" => ("image/x-adobe-dng", false),
         "mp4" => ("video/mp4", true),
         _ => ("application/octet-stream", false),
     }
