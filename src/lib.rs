@@ -12,6 +12,7 @@ mod media;
 mod motion;
 mod perm;
 mod photo;
+mod pmotion;
 mod rtmp;
 mod server;
 mod stream;
@@ -100,6 +101,7 @@ struct Set {
     exif: bool,
     pres: i32,
     raw: bool,
+    mblur: i32,
     sturl: String,
     stkey: String,
     stc: i32,
@@ -156,6 +158,7 @@ impl Set {
             exif: c.boolean("exif", true),
             pres: c.int("pres", 0) as i32,
             raw: c.boolean("raw", false),
+            mblur: c.int("mblur", 0) as i32,
             sturl: c.str("sturl", ""),
             stkey: c.str("stkey", ""),
             stc: c.int("stc", 0) as i32,
@@ -212,6 +215,7 @@ impl Set {
         c.set("exif", b(self.exif));
         c.set("pres", self.pres.to_string());
         c.set("raw", b(self.raw));
+        c.set("mblur", self.mblur.to_string());
         c.set("sturl", self.sturl.trim().to_string());
         c.set("stkey", self.stkey.trim().to_string());
         c.set("stc", self.stc.to_string());
@@ -366,6 +370,8 @@ struct App {
     /// mốc tên gốc của các lần chụp JPEG+RAW chưa lưu (JPEG và DNG lấy riêng hai hàng để trùng tên)
     stamp_jpg: std::cell::RefCell<std::collections::VecDeque<u128>>,
     stamp_dng: std::cell::RefCell<std::collections::VecDeque<u128>>,
+    /// vector chuyển động xem trước đã làm mượt (điểm ảnh ảnh xem trước mỗi khung) cho motion blur giả
+    mv_s: (f32, f32),
     flash_live: bool,
     flash_seq: Option<FlashSeq>,
     user_torch: bool,
@@ -450,6 +456,7 @@ impl App {
             perf_seq: 0,
             stamp_jpg: Default::default(),
             stamp_dng: Default::default(),
+            mv_s: (0.0, 0.0),
             flash_live: false,
             flash_seq: None,
             user_torch: false,
@@ -964,6 +971,10 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // báo cho luồng camera có cần ước lượng chuyển động (motion blur giả) hay không
+        if let Some(c) = &self.cam {
+            c.sh.mblur_on.store(self.s.mblur > 0, Ordering::Relaxed);
+        }
         // RAW: ghép khung RAW với siêu dữ liệu kết quả chụp rồi ghi DNG ở luồng nền
         let mut raw_jobs: Vec<(cam::RawFrame, cam::RawMeta)> = Vec::new();
         if let Some(c) = &self.cam {
@@ -1648,7 +1659,35 @@ impl eframe::App for App {
                 let sz = t.size_vec2();
                 let h = screen.width() * sz.y / sz.x.max(1.0);
                 prev_rect = egui::Rect::from_min_size(egui::pos2(screen.min.x, self.top_y), egui::vec2(screen.width(), h));
-                bg.image(t.id(), prev_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                // Motion blur giả: vẽ lại ảnh xem trước nhiều lần lệch dọc theo chuyển động toàn khung; GPU trộn alpha (lớp i có độ đục
+                // 1/(i+1) nên kết quả là trung bình đều các lần vẽ), CPU không tốn thêm. Biên lấy mẫu kẹp theo mép nên không viền đen.
+                let mut taps = 1usize;
+                let (mut lx, mut ly) = (0.0f32, 0.0f32);
+                if self.s.mblur > 0 {
+                    if let Some(c) = &self.cam {
+                        let a = 0.55f32;
+                        let vx = c.sh.mv_x.load(Ordering::Relaxed) as f32;
+                        let vy = c.sh.mv_y.load(Ordering::Relaxed) as f32;
+                        self.mv_s = (self.mv_s.0 * (1.0 - a) + vx * a, self.mv_s.1 * (1.0 - a) + vy * a);
+                    }
+                    let k = [0.0f32, 0.5, 1.0, 1.6][self.s.mblur.clamp(0, 3) as usize];
+                    let (ax, ay) = (self.mv_s.0 * k, self.mv_s.1 * k);
+                    let len = (ax * ax + ay * ay).sqrt();
+                    let scr = prev_rect.width() / sz.x.max(1.0);
+                    if len * scr >= 2.0 {
+                        let m = (80.0 / len).min(1.0);
+                        lx = ax * m;
+                        ly = ay * m;
+                        taps = (((len * m) * scr / 6.0).ceil() as usize + 1).clamp(2, 9);
+                    }
+                }
+                for i in 0..taps {
+                    let f = if taps > 1 { i as f32 / (taps - 1) as f32 - 0.5 } else { 0.0 };
+                    let (ox, oy) = (lx * f / sz.x.max(1.0), ly * f / sz.y.max(1.0));
+                    let uv = egui::Rect::from_min_max(egui::pos2(-ox, -oy), egui::pos2(1.0 - ox, 1.0 - oy));
+                    let alpha = (255.0 / (i as f32 + 1.0)).round().clamp(1.0, 255.0) as u8;
+                    bg.image(t.id(), prev_rect, uv, egui::Color32::from_white_alpha(alpha));
+                }
             }
         }
         // phần dư dưới ảnh xem trước; khi ảnh tạm mất (đang mở lại camera) thì giữ giá trị cũ để bố cục không nhảy
@@ -2155,6 +2194,7 @@ impl eframe::App for App {
             s_changed |= combo(ui, "AI khử nhiễu / nhòe (NAFNet)", &mut self.s.ai, &["Tắt", "Khử nhiễu", "Khử nhòe", "Cả hai"]);
             s_changed |= combo(ui, "Độ phân giải xử lý AI", &mut self.s.ai_res, &["Nhanh (≤1024 px)", "Cân bằng (≤1536 px)", "Chất lượng (≤2048 px)"]);
             ui.label("Cần tệp mô hình trong thư mục models cạnh config.txt; chạy sau khi chụp, mất vài chục giây.");
+            s_changed |= combo(ui, "Motion blur giả (xem trước)", &mut self.s.mblur, &["Tắt", "Nhẹ", "Vừa", "Mạnh"]);
             s_changed |= ui.checkbox(&mut self.s.perf, "Hiện thông số hiệu năng (fps, ms)").changed();
             ui.separator();
             ui.strong("Video");

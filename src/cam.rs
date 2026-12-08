@@ -299,6 +299,12 @@ pub struct Shared {
     pub raws: Mutex<Vec<RawFrame>>,
     pub raw_metas: Mutex<Vec<RawMeta>>,
     pub raw_armed: AtomicU32,
+    /// motion blur giả: giao diện bật cờ này thì luồng camera ước lượng chuyển động toàn khung và ghi (mv_x, mv_y) theo điểm
+    /// ảnh của ảnh xem trước đã xoay/lật (nội dung dịch bao nhiêu điểm ảnh mỗi khung)
+    pub mblur_on: AtomicBool,
+    pub mv_x: std::sync::atomic::AtomicI32,
+    pub mv_y: std::sync::atomic::AtomicI32,
+    pub pmot: Mutex<crate::pmotion::PMotion>,
     pub live_tx: Mutex<Option<std::sync::mpsc::Sender<i64>>>,
     /// thời gian chuyển một khung xem trước YUV→RGB (µs, trung bình trượt) — hiện ở bảng hiệu năng
     pub conv_us: AtomicU32,
@@ -498,6 +504,30 @@ unsafe fn convert(sh: &Shared, img: *mut AImage) {
     sh.luma.store((sum / n.max(1)) as u32, Ordering::Relaxed);
     sh.dark_pm.store((dark as u64 * 1000 / n.max(1)) as u32, Ordering::Relaxed);
     sh.bright_pm.store((bright as u64 * 1000 / n.max(1)) as u32, Ordering::Relaxed);
+    // Motion blur giả: chuyển động toàn khung từ Y ở 1/2 độ phân giải (chỉ chạy khi giao diện bật)
+    if sh.mblur_on.load(Ordering::Relaxed) {
+        let (hw, hh) = ((cw / 2) / 4 * 4, (ch / 2) / 4 * 4);
+        if hw >= 64 && hh >= 64 {
+            let mut half = vec![0u8; hw * hh];
+            for ty in 0..hh {
+                let row = (cy + ty * 2) * ys + cx;
+                for tx in 0..hw {
+                    half[ty * hw + tx] = *y.get_unchecked(row + tx * 2);
+                }
+            }
+            if let Ok(mut pm) = sh.pmot.lock() {
+                let (mx, my) = pm.step(half, hw, hh);
+                // 1/2 độ phân giải → điểm ảnh nguồn (×2); nguồn → hiển thị: chuyển vị của ma trận ánh xạ (xoay/lật)
+                let (vx, vy) = ((mx * 2) as isize, (my * 2) as isize);
+                let sg: isize = if mirror { -1 } else { 1 };
+                sh.mv_x.store((pxx * sg * vx + pyx * sg * vy) as i32, Ordering::Relaxed);
+                sh.mv_y.store((pxy * vx + pyy * vy) as i32, Ordering::Relaxed);
+            }
+        }
+    } else {
+        sh.mv_x.store(0, Ordering::Relaxed);
+        sh.mv_y.store(0, Ordering::Relaxed);
+    }
     let newf = Frame { w: dw, h: dh, pixels: out };
     let mut _old: Option<Frame> = None;
     if let Ok(mut f) = sh.frame.lock() {
@@ -1092,6 +1122,10 @@ impl Camera {
                 raws: Mutex::new(Vec::new()),
                 raw_metas: Mutex::new(Vec::new()),
                 raw_armed: AtomicU32::new(0),
+                mblur_on: AtomicBool::new(false),
+                mv_x: std::sync::atomic::AtomicI32::new(0),
+                mv_y: std::sync::atomic::AtomicI32::new(0),
+                pmot: Mutex::new(crate::pmotion::PMotion::new()),
                 live_tx: Mutex::new(None),
                 luma: AtomicU32::new(128),
                 dark_pm: AtomicU32::new(0),

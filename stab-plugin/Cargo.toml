@@ -1,6 +1,6 @@
 [package]
 name = "csar-stab"
-version = "26.12.6"
+version = "26.12.8"
 edition = "2021"
 
 [lib]

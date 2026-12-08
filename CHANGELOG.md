@@ -1,6 +1,12 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0812.26 — 08/12/2026
+- **Motion blur giả cho xem trước** (Cài đặt → "Motion blur giả (xem trước)": Tắt / Nhẹ / Vừa / Mạnh; mặc định Tắt):
+  - Luồng camera ước lượng chuyển động toàn khung (dịch tịnh tiến) từ Y ở 1/2 độ phân giải bằng tìm SAD hai mức (`src/pmotion.rs`), chỉ chạy khi bật; vector đổi sang hệ toạ độ ảnh xem trước (đã xoay/lật).
+  - Giao diện làm mượt vector rồi vẽ lại ảnh xem trước 2–9 lần lệch dọc theo hướng chuyển động; GPU trộn alpha (lớp i có độ đục 1/(i+1) nên là trung bình đều), CPU không tốn thêm. Biên lấy mẫu kẹp theo mép nên không có viền đen. Chiều dài mờ = hệ số (0,5 / 1 / 1,6) × chuyển động mỗi khung, tối đa 80 điểm ảnh, dưới ~2 điểm ảnh màn hình thì không mờ.
+  - Chỉ ảnh xem trước: ảnh chụp và video không đổi. Chỉ bù chuyển động của cả khung (rung/lia máy); vật chuyển động riêng trên nền đứng yên không bị mờ thêm. Xoay camera quanh trục ngắm và zoom không được mô hình hoá.
+
 ## 0612.26 — 06/12/2026
 - **Chụp thêm ảnh RAW (DNG)** (Cài đặt → Ảnh → "Chụp thêm ảnh RAW (DNG) — chế độ Ảnh"; đổi cài đặt này sẽ mở lại camera):
   - Thêm luồng RAW_SENSOR (RAW16) vào phiên camera chế độ Ảnh. Một lần bấm chụp một yêu cầu duy nhất lấy JPEG + RAW cùng một lần phơi sáng; JPEG lưu như thường, RAW ghi thêm `IMG_<mốc>.dng` cùng tên gốc với JPEG.
