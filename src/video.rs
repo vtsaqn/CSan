@@ -451,6 +451,8 @@ struct Pend {
     newest0: i64,
     anewest0: i64,
     w: Instant,
+    /// kiểu "3 s trước lúc bấm" (clip kết thúc ngay sau ảnh chính) thay vì 1,5 s trước + 1,5 s sau
+    pre_only: bool,
 }
 
 pub struct Live {
@@ -470,11 +472,12 @@ unsafe fn build_clip(
     t: i64,
     dir: &PathBuf,
     orient: i32,
+    pre_only: bool,
 ) -> ClipResult {
     if fmt.is_null() || ring.is_empty() {
         return Err("Không có dữ liệu Live".to_string());
     }
-    let lo = t - 1_500_000;
+    let lo = t - if pre_only { 3_000_000 } else { 1_500_000 };
     // bắt đầu tại khung chủ đạo GẦN NHẤT mốc (chụp − 1,5 s) (trước đây lấy khung chủ đạo trước mốc nên có thể dài tới ~2,5 s)
     let mut start: Option<usize> = None;
     let mut best = i64::MAX;
@@ -488,9 +491,10 @@ unsafe fn build_clip(
         }
     }
     let start = start.ok_or_else(|| "Không có keyframe".to_string())?;
-    // Ảnh chính phải nằm GIỮA clip: phần sau bằng đúng phần trước (khung chủ đạo cách mốc ≤ ~0,13 s nên tổng ≈ 3 s).
-    let pre = (t - ring[start].pts).clamp(0, 2_000_000);
-    let hi = t + pre;
+    // Kiểu 1,5 s trước + 1,5 s sau: phần sau bằng đúng phần trước nên ảnh chính nằm GIỮA clip.
+    // Kiểu 3 s trước: clip kết thúc ngay sau ảnh chính (thêm 20 ms để khung ngay lúc chụp được đưa vào).
+    let pre = (t - ring[start].pts).clamp(0, 4_000_000);
+    let hi = if pre_only { t + 20_000 } else { t + pre.min(2_000_000) };
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join(format!("clip_{}.mp4", boottime_us()));
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(|e| e.to_string())?;
@@ -553,6 +557,7 @@ fn live_run(
     dir: PathBuf,
     orient: i32,
     audio: bool,
+    mode: Arc<std::sync::atomic::AtomicU32>,
 ) {
     unsafe {
         if AMediaCodec_start(enc.codec) != 0 {
@@ -633,7 +638,7 @@ fn live_run(
             }
             while let Ok(m) = rx.try_recv() {
                 if m == LIVE_ARM {
-                    pend.push(Pend { t: None, newest0: newest, anewest0: anewest, w: Instant::now() });
+                    pend.push(Pend { t: None, newest0: newest, anewest0: anewest, w: Instant::now(), pre_only: mode.load(Ordering::Relaxed) == 1 });
                 } else if m == LIVE_CANCEL {
                     if let Some(pos) = pend.iter().rposition(|p| p.t.is_none()) {
                         pend.remove(pos);
@@ -645,21 +650,24 @@ fn live_run(
             }
             let mut i = 0;
             while i < pend.len() {
-                // chưa có mốc cảm biến sau 1,5 s (đọc thẻ lỗi) → dùng mốc lúc bấm như trước; ghi lại để mốc của lần chụp sau
+                // chưa có mốc cảm biến sau 1,5 s (đọc thẻ lỗi) → dùng mốc lúc bấm; ghi lại để mốc của lần chụp sau
                 // (chụp liên tiếp) không bị gán nhầm cho lần này
                 if pend[i].t.is_none() && pend[i].w.elapsed() > Duration::from_millis(1500) {
                     pend[i].t = Some(pend[i].newest0);
                 }
                 let tt = pend[i].t;
+                let pre_only = pend[i].pre_only;
+                // kiểu 3 s trước chỉ cần đợi khung mới nhất vượt mốc chụp; kiểu đối xứng đợi thêm ~1,5 s phần sau
+                let need: i64 = if pre_only { 60_000 } else { 1_700_000 };
                 let ready = match tt {
-                    Some(t) => newest >= t + 1_700_000 || pend[i].w.elapsed() > Duration::from_millis(4500),
+                    Some(t) => newest >= t + need || pend[i].w.elapsed() > Duration::from_millis(4500),
                     None => false,
                 };
                 if ready {
                     let t = tt.unwrap_or(pend[i].newest0);
                     let (n0, a0) = (pend[i].newest0, pend[i].anewest0);
                     let delta = if a0 != 0 && n0 != 0 { n0 - a0 } else { 0 };
-                    let r = build_clip(&ring, fmt, &aring, afmt, delta, t, &dir, orient);
+                    let r = build_clip(&ring, fmt, &aring, afmt, delta, t, &dir, orient, pre_only);
                     if let Ok(mut o) = out.lock() {
                         o.push(r);
                     }
@@ -684,12 +692,12 @@ fn live_run(
 }
 
 impl Live {
-    pub fn start(enc: Encoder, dir: PathBuf, orient: i32, audio: bool) -> Live {
+    pub fn start(enc: Encoder, dir: PathBuf, orient: i32, audio: bool, mode: Arc<std::sync::atomic::AtomicU32>) -> Live {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<i64>();
         let clips = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (s2, c2) = (stop.clone(), clips.clone());
-        let handle = std::thread::Builder::new().name("csan-live".to_string()).spawn(move || live_run(enc, rx, c2, s2, dir, orient, audio)).ok();
+        let handle = std::thread::Builder::new().name("csan-live".to_string()).spawn(move || live_run(enc, rx, c2, s2, dir, orient, audio, mode)).ok();
         Live { stop, tx, handle, clips }
     }
     /// Báo "vừa bấm chụp" (mốc thời gian cảm biến của ảnh gửi sau qua `sender`).

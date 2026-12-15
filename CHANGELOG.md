@@ -1,6 +1,12 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 1312.26 — 13/12/2026
+- **Ảnh Live có hai kiểu** (Cài đặt → "Kiểu ảnh Live"; đổi được ngay, không cần mở lại camera):
+  - "1,5 s trước + 1,5 s sau" (mặc định, như trước): ảnh chính nằm giữa clip ~3 s, phải giữ máy thêm ~1,5 s sau khi bấm.
+  - "3 s trước lúc bấm": clip gồm 3 s ngay trước lúc chụp và kết thúc ở ảnh chính; không cần giữ máy sau khi bấm nên clip xong nhanh hơn (chỉ chờ khung mới nhất vượt mốc chụp ~0,06 s thay vì ~1,7 s). Cần camera đã mở ≥3 s để đủ khung trước, nếu ít hơn thì clip ngắn hơn tương ứng.
+  - Kiểu được ghi nhận lúc bấm nên đổi cài đặt giữa chừng không ảnh hưởng ảnh đang xử lý. Chụp liên tiếp, ổn định video Live và flash Live đều dùng được ở cả hai kiểu (flash Live kiểu "3 s trước" chỉ giữ đèn thêm ~0,4 s sau khi chụp; clip sẽ chứa cả đoạn bật đèn đo sáng).
+
 ## 0812.26 — 08/12/2026
 - **Motion blur giả cho xem trước** (Cài đặt → "Motion blur giả (xem trước)": Tắt / Nhẹ / Vừa / Mạnh; mặc định Tắt):
   - Luồng camera ước lượng chuyển động toàn khung (dịch tịnh tiến) từ Y ở 1/2 độ phân giải bằng tìm SAD hai mức (`src/pmotion.rs`), chỉ chạy khi bật; vector đổi sang hệ toạ độ ảnh xem trước (đã xoay/lật).

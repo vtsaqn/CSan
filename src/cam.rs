@@ -295,6 +295,8 @@ pub struct Shared {
     /// đang chờ mốc thời gian cảm biến của ảnh Live vừa bấm chụp
     /// số lần chụp Live đã bấm mà chưa nhận mốc thời gian cảm biến (chụp liên tiếp có thể > 1)
     pub live_armed: AtomicU32,
+    /// kiểu ảnh Live: 0 = 1,5 s trước + 1,5 s sau, 1 = 3 s trước lúc bấm (giao diện đặt, luồng Live đọc mỗi lần bấm)
+    pub live_mode: Arc<AtomicU32>,
     /// khung RAW đã nhận (tối đa 2) và siêu dữ liệu kết quả chụp tương ứng; số lần chụp RAW chưa nhận kết quả
     pub raws: Mutex<Vec<RawFrame>>,
     pub raw_metas: Mutex<Vec<RawMeta>>,
@@ -1119,6 +1121,7 @@ impl Camera {
                 torch_shot: AtomicBool::new(false),
                 conv_us: AtomicU32::new(0),
                 live_armed: AtomicU32::new(0),
+                live_mode: Arc::new(AtomicU32::new(0)),
                 raws: Mutex::new(Vec::new()),
                 raw_metas: Mutex::new(Vec::new()),
                 raw_armed: AtomicU32::new(0),
@@ -1346,7 +1349,7 @@ impl Camera {
             }
             if o.live {
                 if let Some(enc) = c.enc.take() {
-                    c.live = Some(video::Live::start(enc, o.dir.clone(), c.info.sensor_ori, o.live_audio));
+                    c.live = Some(video::Live::start(enc, o.dir.clone(), c.info.sensor_ori, o.live_audio, c.sh.live_mode.clone()));
                     if let Some(l) = c.live.as_ref() {
                         if let Ok(mut g) = c.sh.live_tx.lock() {
                             *g = Some(l.sender());

@@ -102,6 +102,7 @@ struct Set {
     pres: i32,
     raw: bool,
     mblur: i32,
+    lmode: i32,
     sturl: String,
     stkey: String,
     stc: i32,
@@ -159,6 +160,7 @@ impl Set {
             pres: c.int("pres", 0) as i32,
             raw: c.boolean("raw", false),
             mblur: c.int("mblur", 0) as i32,
+            lmode: c.int("lmode", 0) as i32,
             sturl: c.str("sturl", ""),
             stkey: c.str("stkey", ""),
             stc: c.int("stc", 0) as i32,
@@ -216,6 +218,7 @@ impl Set {
         c.set("pres", self.pres.to_string());
         c.set("raw", b(self.raw));
         c.set("mblur", self.mblur.to_string());
+        c.set("lmode", self.lmode.to_string());
         c.set("sturl", self.sturl.trim().to_string());
         c.set("stkey", self.stkey.trim().to_string());
         c.set("stc", self.stc.to_string());
@@ -974,6 +977,7 @@ impl App {
         // báo cho luồng camera có cần ước lượng chuyển động (motion blur giả) hay không
         if let Some(c) = &self.cam {
             c.sh.mblur_on.store(self.s.mblur > 0, Ordering::Relaxed);
+            c.sh.live_mode.store(self.s.lmode.clamp(0, 1) as u32, Ordering::Relaxed);
         }
         // RAW: ghép khung RAW với siêu dữ liệu kết quả chụp rồi ghi DNG ở luồng nền
         let mut raw_jobs: Vec<(cam::RawFrame, cam::RawMeta)> = Vec::new();
@@ -1084,7 +1088,9 @@ impl App {
                     if live {
                         // Live: giữ đèn sáng liên tục (clip 3 s sẽ chứa cả đoạn trước và sau ảnh chính, tắt/bật đèn giữa clip trông rất xấu)
                         self.live_shoot();
-                        self.flash_seq = Some(FlashSeq::LiveHold(now + Duration::from_millis(FLASH_LIVE_HOLD_MS)));
+                        // kiểu 3 s trước không có phần sau ảnh chính nên chỉ cần giữ đèn thêm một chút
+                        let hold = if self.s.lmode == 1 { 400 } else { FLASH_LIVE_HOLD_MS };
+                        self.flash_seq = Some(FlashSeq::LiveHold(now + Duration::from_millis(hold)));
                     } else {
                         self.flash_seq = Some(FlashSeq::Dark(now + Duration::from_millis(FLASH_DARK_MS)));
                     }
@@ -1267,7 +1273,13 @@ impl App {
             Some(Ok(_)) => {
                 self.live_pend.push(LivePend { jpeg: None, clip: None, t: Instant::now() });
                 let n = self.live_pend.len();
-                let msg = if n > 1 { format!("Đang chụp Live… ({} ảnh đang xử lý)", n) } else { "Đang chụp Live… giữ yên máy 1,5 giây".to_string() };
+                let msg = if n > 1 {
+                    format!("Đang chụp Live… ({} ảnh đang xử lý)", n)
+                } else if self.s.lmode == 1 {
+                    "Đang chụp Live (lưu 3 s trước lúc bấm)…".to_string()
+                } else {
+                    "Đang chụp Live… giữ yên máy 1,5 giây".to_string()
+                };
                 self.set_status(&msg);
             }
             Some(Err(e)) => self.set_status(&e),
@@ -2204,6 +2216,7 @@ impl eframe::App for App {
             s_changed |= combo(ui, "Chống rung", &mut self.s.eis, &["Tắt", "EIS", "EIS nâng cao", "OIS"]);
             s_changed |= combo(ui, "Thiếu sáng", &mut self.s.vlow, &["Giữ 30 fps", "Cho giảm fps"]);
             s_changed |= ui.checkbox(&mut self.s.audio, "Ghi âm thanh (mic chính của máy)").changed();
+            s_changed |= combo(ui, "Kiểu ảnh Live", &mut self.s.lmode, &["1,5 s trước + 1,5 s sau", "3 s trước lúc bấm"]);
             s_changed |= ui.checkbox(&mut self.s.lstab, "Ổn định video ảnh Live (trên máy)").changed();
             s_changed |= ui.checkbox(&mut self.s.vloc, "Ổn định video quay (trên máy)").changed();
             if ui.button("Ổn định ảnh Live đã chụp…").clicked() {
