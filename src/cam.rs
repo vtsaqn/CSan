@@ -172,6 +172,35 @@ const T_S_COLOR1: u32 = 917511; // SENSOR_COLOR_TRANSFORM1
 const T_S_FWD1: u32 = 917513; // SENSOR_FORWARD_MATRIX1
 const T_S_BLACK: u32 = 917516; // SENSOR_BLACK_LEVEL_PATTERN
 const T_S_NEUTRAL: u32 = 917522; // SENSOR_NEUTRAL_COLOR_POINT (kết quả chụp)
+// Phát hiện khuôn mặt (chế độ chân dung). STATISTICS = 0x11 → 0x110000; STATISTICS_INFO = 0x12 → 0x120000.
+const T_FACE_MODE: u32 = 1114112; // STATISTICS_FACE_DETECT_MODE (yêu cầu)
+const T_FACE_LMARKS: u32 = 1114115; // STATISTICS_FACE_LANDMARKS: int32[n*6] mắt trái, mắt phải, miệng (chỉ chế độ FULL)
+const T_FACE_RECTS: u32 = 1114116; // STATISTICS_FACE_RECTANGLES: int32[n*4] xmin,ymin,xmax,ymax theo mảng cảm biến
+const T_FACE_SCORES: u32 = 1114117; // STATISTICS_FACE_SCORES: byte[n]
+const T_SINFO_FACE_MODES: u32 = 1179648; // STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES: byte[]
+
+// ---------- khuôn mặt (chế độ chân dung) ----------
+/// Khuôn mặt thô từ camera, toạ độ theo mảng cảm biến (điểm ảnh).
+#[derive(Clone)]
+pub struct RawFace {
+    pub rect: [i32; 4],
+    pub eyes: Option<[i32; 4]>,
+    pub mouth: Option<[i32; 2]>,
+    pub score: u8,
+}
+
+#[derive(Default)]
+pub struct FaceSet {
+    pub t: Option<Instant>,
+    pub faces: Vec<RawFace>,
+}
+
+/// Khuôn mặt đã đổi sang toạ độ chuẩn hoá 0..1 của ảnh xem trước đang hiển thị (đã cắt tỉ lệ, xoay, lật).
+pub struct DispFace {
+    pub rect: [f32; 4],
+    pub eyes: Option<[f32; 4]>,
+    pub mouth: Option<[f32; 2]>,
+}
 
 // ---------- RAW / DNG ----------
 /// Khung RAW_SENSOR đã bỏ đệm cuối hàng: w*h mẫu 16 bit little-endian.
@@ -307,6 +336,9 @@ pub struct Shared {
     pub mv_x: std::sync::atomic::AtomicI32,
     pub mv_y: std::sync::atomic::AtomicI32,
     pub pmot: Mutex<crate::pmotion::PMotion>,
+    /// khuôn mặt mới nhất từ kết quả xem trước; luồng camera chỉ đọc thẻ khi giao diện bật cờ
+    pub faces: Mutex<FaceSet>,
+    pub faces_on: AtomicBool,
     pub live_tx: Mutex<Option<std::sync::mpsc::Sender<i64>>>,
     /// thời gian chuyển một khung xem trước YUV→RGB (µs, trung bình trượt) — hiện ở bảng hiệu năng
     pub conv_us: AtomicU32,
@@ -651,6 +683,51 @@ unsafe extern "C" fn on_jpeg(ctx: *mut c_void, reader: *mut AImageReader) {
     }
 }
 
+unsafe fn read_bytes(md: *mut ACameraMetadata, tag: u32) -> Vec<u8> {
+    let mut e = ConstEntry { tag: 0, typ: 0, count: 0, data: std::ptr::null() };
+    if ACameraMetadata_getConstEntry(md, tag, &mut e) != 0 || e.data.is_null() {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(e.data as *const u8, e.count as usize).to_vec()
+}
+
+/// Kết quả của từng khung xem trước (chỉ gắn khi chế độ chân dung bật): lấy khuôn mặt, mắt, miệng do camera phát hiện.
+unsafe extern "C" fn on_preview_done(ctx: *mut c_void, _s: *mut ACameraCaptureSession, _r: *mut ACaptureRequest, res: *const ACameraMetadata) {
+    let sh = &*(ctx as *const Shared);
+    if !sh.faces_on.load(Ordering::Relaxed) {
+        return;
+    }
+    let md = res as *mut ACameraMetadata;
+    let rects = read_i32s(md, T_FACE_RECTS);
+    let n = rects.len() / 4;
+    let scores = read_bytes(md, T_FACE_SCORES);
+    let lm = read_i32s(md, T_FACE_LMARKS);
+    let mut faces: Vec<RawFace> = Vec::new();
+    for i in 0..n.min(4) {
+        let score = scores.get(i).copied().unwrap_or(100);
+        if score < 40 {
+            continue;
+        }
+        let r = [rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3]];
+        if r[2] <= r[0] || r[3] <= r[1] {
+            continue;
+        }
+        let (mut eyes, mut mouth) = (None, None);
+        if lm.len() >= (i + 1) * 6 {
+            let l = &lm[i * 6..i * 6 + 6];
+            if l.iter().all(|v| *v >= 0) {
+                eyes = Some([l[0], l[1], l[2], l[3]]);
+                mouth = Some([l[4], l[5]]);
+            }
+        }
+        faces.push(RawFace { rect: r, eyes, mouth, score });
+    }
+    if let Ok(mut g) = sh.faces.lock() {
+        g.t = Some(Instant::now());
+        g.faces = faces;
+    }
+}
+
 unsafe extern "C" fn on_raw(ctx: *mut c_void, reader: *mut AImageReader) {
     let sh = &*(ctx as *const Shared);
     if sh.closing.load(Ordering::SeqCst) {
@@ -707,11 +784,13 @@ pub struct Ctl {
     pub eis: u8,
     pub low_fps: bool,
     pub recording: bool,
+    /// bật phát hiện khuôn mặt trong yêu cầu xem trước
+    pub faces: bool,
 }
 
 impl Default for Ctl {
     fn default() -> Ctl {
-        Ctl { zoom: 1.0, torch: false, ae_lock: false, awb_lock: false, af: None, night: false, eis: 0, low_fps: false, recording: false }
+        Ctl { zoom: 1.0, torch: false, ae_lock: false, awb_lock: false, af: None, night: false, eis: 0, low_fps: false, recording: false, faces: false }
     }
 }
 
@@ -899,6 +978,8 @@ pub struct Camera {
     pub jpg_sizes: Vec<(i32, i32)>,
     /// đã thêm được luồng RAW vào phiên camera (máy hỗ trợ và cho ghép cùng xem trước + JPEG)
     pub raw_ok: bool,
+    /// chế độ phát hiện khuôn mặt dùng được: 0 = không hỗ trợ, 1 = ô khuôn mặt, 2 = thêm mắt/miệng
+    pub face_mode: u8,
     pub dng: DngStatic,
     raw_size: (i32, i32),
     rd_r: *mut AImageReader,
@@ -999,6 +1080,7 @@ impl Camera {
             let mut prv: Vec<(i32, i32)> = Vec::new();
             let mut rawv: Vec<(i32, i32)> = Vec::new();
             let mut dng = DngStatic::default();
+            let mut face_mode = 0u8;
             let mut md: *mut ACameraMetadata = null_mut();
             if ACameraManager_getCameraCharacteristics(mgr, id.as_ptr(), &mut md) == 0 && !md.is_null() {
                 let a = read_i32s(md, T_ACTIVE_ARRAY);
@@ -1050,6 +1132,14 @@ impl Camera {
                 dng.color1 = read_rationals(md, T_S_COLOR1);
                 dng.cal1 = read_rationals(md, T_S_CAL1);
                 dng.fwd1 = read_rationals(md, T_S_FWD1);
+                let fm = read_bytes(md, T_SINFO_FACE_MODES);
+                face_mode = if fm.contains(&2) {
+                    2
+                } else if fm.contains(&1) {
+                    1
+                } else {
+                    0
+                };
                 ACameraMetadata_free(md);
             }
             let raw_size = rawv.iter().copied().max_by_key(|s| s.0 as i64 * s.1 as i64).unwrap_or((0, 0));
@@ -1129,6 +1219,8 @@ impl Camera {
                 mv_x: std::sync::atomic::AtomicI32::new(0),
                 mv_y: std::sync::atomic::AtomicI32::new(0),
                 pmot: Mutex::new(crate::pmotion::PMotion::new()),
+                faces: Mutex::new(FaceSet::default()),
+                faces_on: AtomicBool::new(false),
                 live_tx: Mutex::new(None),
                 luma: AtomicU32::new(128),
                 dark_pm: AtomicU32::new(0),
@@ -1154,6 +1246,7 @@ impl Camera {
                 jsize,
                 jpg_sizes: jpg.clone(),
                 raw_ok: false,
+                face_mode,
                 dng,
                 raw_size,
                 rd_r: null_mut(),
@@ -1378,6 +1471,129 @@ impl Camera {
         Some(StreamKeep { tx: ss.tx.clone(), active: ss.active.clone(), first_ts: ss.first_ts.clone(), streamer, ow: ss.ow as i32, oh: ss.oh as i32 })
     }
 
+    fn preview_cb(&self) -> CaptureCb {
+        CaptureCb {
+            context: self.ctx as *mut c_void,
+            on_started: None,
+            on_progressed: None,
+            on_completed: Some(on_preview_done),
+            on_failed: None,
+            on_seq_done: None,
+            on_seq_abort: None,
+            on_buf_lost: None,
+        }
+    }
+
+    /// Điểm theo toạ độ mảng cảm biến → toạ độ chuẩn hoá 0..1 trên ảnh xem trước đang hiển thị (cắt tỉ lệ, xoay, lật như `convert`).
+    fn sensor_to_display(&self, x: f32, y: f32) -> (f32, f32) {
+        let c = self.crop();
+        let u0 = (x - c[0] as f32) / (c[2] as f32).max(1.0);
+        let v0 = (y - c[1] as f32) / (c[3] as f32).max(1.0);
+        let pc = self.pcrop;
+        let su = (u0 - pc[0]) / pc[2].max(1e-3);
+        let sv = (v0 - pc[1]) / pc[3].max(1e-3);
+        let (mut dx, dy) = match self.sh.rot {
+            90 => (1.0 - sv, su),
+            270 => (sv, 1.0 - su),
+            180 => (1.0 - su, 1.0 - sv),
+            _ => (su, sv),
+        };
+        if self.sh.mirror {
+            dx = 1.0 - dx;
+        }
+        (dx, dy)
+    }
+
+    /// Khuôn mặt còn mới (≤0,7 s) theo toạ độ ảnh xem trước đang hiển thị.
+    pub fn faces_display(&self) -> Vec<DispFace> {
+        let set = match self.sh.faces.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        if !matches!(set.t, Some(t) if t.elapsed() < Duration::from_millis(700)) {
+            return Vec::new();
+        }
+        set.faces
+            .iter()
+            .map(|f| {
+                let p0 = self.sensor_to_display(f.rect[0] as f32, f.rect[1] as f32);
+                let p1 = self.sensor_to_display(f.rect[2] as f32, f.rect[3] as f32);
+                let rect = [p0.0.min(p1.0), p0.1.min(p1.1), p0.0.max(p1.0), p0.1.max(p1.1)];
+                let eyes = f.eyes.map(|e| {
+                    let a = self.sensor_to_display(e[0] as f32, e[1] as f32);
+                    let b = self.sensor_to_display(e[2] as f32, e[3] as f32);
+                    [a.0, a.1, b.0, b.1]
+                });
+                let mouth = f.mouth.map(|m| {
+                    let a = self.sensor_to_display(m[0] as f32, m[1] as f32);
+                    [a.0, a.1]
+                });
+                DispFace { rect, eyes, mouth }
+            })
+            .collect()
+    }
+
+    /// Điểm lấy nét: giữa hai mắt (nếu có) hoặc tâm khuôn mặt lớn nhất, theo toạ độ mảng cảm biến.
+    pub fn best_face_point(&self) -> Option<(f32, f32)> {
+        let set = self.sh.faces.lock().ok()?;
+        if !matches!(set.t, Some(t) if t.elapsed() < Duration::from_millis(700)) {
+            return None;
+        }
+        let f = set.faces.iter().max_by_key(|f| (f.rect[2] - f.rect[0]).max(0) as i64 * (f.rect[3] - f.rect[1]).max(0) as i64)?;
+        if let Some(e) = f.eyes {
+            return Some(((e[0] + e[2]) as f32 * 0.5, (e[1] + e[3]) as f32 * 0.5));
+        }
+        Some(((f.rect[0] + f.rect[2]) as f32 * 0.5, (f.rect[1] + f.rect[3]) as f32 * 0.5))
+    }
+
+    /// Khuôn mặt lúc bấm chụp, chuẩn hoá theo khung JPEG (hướng cảm biến, chưa xoay) + hướng "xuống" theo điểm ảnh khung đó.
+    pub fn faces_for_capture(&self) -> (Vec<crate::portrait::NFace>, (f32, f32)) {
+        let down = match self.sh.rot {
+            90 => (1.0, 0.0),
+            270 => (-1.0, 0.0),
+            180 => (0.0, -1.0),
+            _ => (0.0, 1.0),
+        };
+        let c = self.crop();
+        let mut out: Vec<crate::portrait::NFace> = Vec::new();
+        if let Ok(set) = self.sh.faces.lock() {
+            if matches!(set.t, Some(t) if t.elapsed() < Duration::from_millis(1500)) {
+                for f in set.faces.iter() {
+                    let nx = |x: i32| ((x - c[0]) as f32 / c[2].max(1) as f32).clamp(0.0, 1.0);
+                    let ny = |y: i32| ((y - c[1]) as f32 / c[3].max(1) as f32).clamp(0.0, 1.0);
+                    out.push(crate::portrait::NFace { rect: [nx(f.rect[0]), ny(f.rect[1]), nx(f.rect[2]), ny(f.rect[3])] });
+                }
+            }
+        }
+        (out, down)
+    }
+
+    /// Đặt vùng lấy nét/đo sáng tại điểm (toạ độ mảng cảm biến); bỏ qua nếu dịch chuyển nhỏ để AF không giật.
+    pub fn set_af_sensor(&mut self, x: f32, y: f32) {
+        let c = self.crop();
+        let nx = ((x - c[0] as f32) / (c[2] as f32).max(1.0)).clamp(0.0, 1.0);
+        let ny = ((y - c[1] as f32) / (c[3] as f32).max(1.0)).clamp(0.0, 1.0);
+        if let Some((ox, oy)) = self.ctl.af {
+            if (ox - nx).abs() < 0.02 && (oy - ny).abs() < 0.02 {
+                return;
+            }
+        }
+        self.ctl.af = Some((nx, ny));
+        let _ = self.apply();
+    }
+
+    pub fn clear_af(&mut self) {
+        if self.ctl.af.is_some() {
+            self.ctl.af = None;
+            let _ = self.apply();
+        }
+    }
+
+    /// Đang trong thời gian chạm lấy nét thủ công (không để theo dõi khuôn mặt ghi đè).
+    pub fn tap_focus_active(&self) -> bool {
+        self.af_until.is_some()
+    }
+
     fn capture_cb(&self) -> CaptureCb {
         CaptureCb {
             context: self.ctx as *mut c_void,
@@ -1438,6 +1654,9 @@ impl Camera {
         set8(T_AF_MODE, if self.video && !still { 3 } else { 4 });
         set8(T_AE_LOCK, self.ctl.ae_lock as u8);
         set8(T_AWB_LOCK, self.ctl.awb_lock as u8);
+        if self.ctl.faces && self.face_mode > 0 {
+            set8(T_FACE_MODE, self.face_mode);
+        }
         set8(T_FLASH_MODE, if self.ctl.torch && self.info.has_flash { 2 } else { 0 });
         set32(T_CROP, &self.crop());
         if let Some((x, y)) = self.ctl.af {
@@ -1479,7 +1698,10 @@ impl Camera {
                 ACaptureRequest_addTarget(r, self.tgt_v);
             }
             let mut rr = r;
-            let st = ACameraCaptureSession_setRepeatingRequest(self.sess, null_mut(), 1, &mut rr, null_mut());
+            // có callback kết quả (đọc khuôn mặt) chỉ khi chế độ chân dung đang bật; còn lại giữ null như trước
+            let mut pcb = self.preview_cb();
+            let cbp: *mut c_void = if self.ctl.faces && self.face_mode > 0 { &mut pcb as *mut CaptureCb as *mut c_void } else { null_mut() };
+            let st = ACameraCaptureSession_setRepeatingRequest(self.sess, cbp, 1, &mut rr, null_mut());
             if !self.req_p.is_null() {
                 ACaptureRequest_free(self.req_p);
             }

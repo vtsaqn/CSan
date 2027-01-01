@@ -13,6 +13,7 @@ mod motion;
 mod perm;
 mod photo;
 mod pmotion;
+mod portrait;
 mod rtmp;
 mod server;
 mod stream;
@@ -103,6 +104,9 @@ struct Set {
     raw: bool,
     mblur: i32,
     lmode: i32,
+    /// chế độ chân dung (làm mờ phông, giữ người) và khẩu độ mô phỏng f/1.4–f/16
+    portrait: bool,
+    pf: f32,
     sturl: String,
     stkey: String,
     stc: i32,
@@ -161,6 +165,8 @@ impl Set {
             raw: c.boolean("raw", false),
             mblur: c.int("mblur", 0) as i32,
             lmode: c.int("lmode", 0) as i32,
+            portrait: c.boolean("portrait", false),
+            pf: c.str("pf", "2.0").parse::<f32>().unwrap_or(2.0).clamp(portrait::F_MIN, portrait::F_MAX),
             sturl: c.str("sturl", ""),
             stkey: c.str("stkey", ""),
             stc: c.int("stc", 0) as i32,
@@ -219,6 +225,8 @@ impl Set {
         c.set("raw", b(self.raw));
         c.set("mblur", self.mblur.to_string());
         c.set("lmode", self.lmode.to_string());
+        c.set("portrait", b(self.portrait));
+        c.set("pf", format!("{:.2}", self.pf));
         c.set("sturl", self.sturl.trim().to_string());
         c.set("stkey", self.stkey.trim().to_string());
         c.set("stc", self.stc.to_string());
@@ -284,6 +292,97 @@ fn list_live_files() -> Vec<PathBuf> {
     v.reverse();
     v.truncate(40);
     v
+}
+
+fn fmt_f(f: f32) -> String {
+    if f < 10.0 {
+        format!("{:.1}", f)
+    } else {
+        format!("{:.0}", f)
+    }
+}
+
+/// Ảnh xem trước rất nhỏ rồi làm mờ nhẹ cho phông của chế độ chân dung; phóng lên bằng nội suy song tuyến nên mịn như bị mờ nhiều.
+/// `s` = 0..1 (f/16..f/1.4) quyết định mức thu nhỏ (càng mờ càng nhỏ).
+fn portrait_blur_small(img: &egui::ColorImage, s: f32) -> egui::ColorImage {
+    let [w, h] = img.size;
+    let d = ((5.0 + 30.0 * s.max(0.0).powf(1.2)) as usize).clamp(4, 40);
+    let (sw, sh) = ((w / d).max(2), (h / d).max(2));
+    let mut px = vec![[0u8; 3]; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for j in 0..3usize {
+                for i in 0..3usize {
+                    let xx = (x * d + (2 * i + 1) * d / 6).min(w - 1);
+                    let yy = (y * d + (2 * j + 1) * d / 6).min(h - 1);
+                    let c = img.pixels[yy * w + xx];
+                    r += c.r() as u32;
+                    g += c.g() as u32;
+                    b += c.b() as u32;
+                }
+            }
+            px[y * sw + x] = [(r / 9) as u8, (g / 9) as u8, (b / 9) as u8];
+        }
+    }
+    let mut out = vec![egui::Color32::BLACK; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let xx = (x as i32 + dx).clamp(0, sw as i32 - 1) as usize;
+                    let yy = (y as i32 + dy).clamp(0, sh as i32 - 1) as usize;
+                    let p = px[yy * sw + xx];
+                    r += p[0] as u32;
+                    g += p[1] as u32;
+                    b += p[2] as u32;
+                    n += 1;
+                }
+            }
+            out[y * sw + x] = egui::Color32::from_rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
+        }
+    }
+    egui::ColorImage { size: [sw, sh], pixels: out }
+}
+
+/// Lưới tam giác hình elip quanh người (đầu + vai + thân trên), vẽ ảnh nét với độ đục giảm dần ra mép → mép mềm trên phông mờ.
+fn portrait_mesh(tex: egui::TextureId, rect: egui::Rect, f: &cam::DispFace) -> egui::Mesh {
+    let (w, h) = (rect.width(), rect.height());
+    let (fw, fh) = ((f.rect[2] - f.rect[0]).abs() * w, (f.rect[3] - f.rect[1]).abs() * h);
+    let s = fw.max(fh).max(1.0);
+    let cx = (f.rect[0] + f.rect[2]) * 0.5 * w + rect.left();
+    let cy = (f.rect[1] + f.rect[3]) * 0.5 * h + rect.top();
+    let (ecx, ecy) = (cx, cy + 1.15 * s);
+    let (rx, ry) = (1.45 * s, 2.4 * s);
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let uv = |p: egui::Pos2| egui::pos2((p.x - rect.left()) / w.max(1.0), (p.y - rect.top()) / h.max(1.0));
+    let add = |mesh: &mut egui::Mesh, p: egui::Pos2, a: u8| {
+        mesh.vertices.push(egui::epaint::Vertex { pos: p, uv: uv(p), color: egui::Color32::from_white_alpha(a) });
+    };
+    const SEG: usize = 40;
+    let rings: [(f32, u8); 3] = [(0.85, 255), (1.05, 128), (1.3, 0)];
+    add(&mut mesh, egui::pos2(ecx, ecy), 255);
+    for &(rf, a) in rings.iter() {
+        for i in 0..SEG {
+            let th = i as f32 / SEG as f32 * std::f32::consts::TAU;
+            add(&mut mesh, egui::pos2(ecx + rf * rx * th.cos(), ecy + rf * ry * th.sin()), a);
+        }
+    }
+    for i in 0..SEG {
+        let (a, b) = (1 + i as u32, 1 + ((i + 1) % SEG) as u32);
+        mesh.indices.extend_from_slice(&[0, a, b]);
+    }
+    for k in 0..2usize {
+        let base0 = 1 + (k * SEG) as u32;
+        let base1 = base0 + SEG as u32;
+        for i in 0..SEG {
+            let n = ((i + 1) % SEG) as u32;
+            let i = i as u32;
+            mesh.indices.extend_from_slice(&[base0 + i, base1 + i, base1 + n, base0 + i, base1 + n, base0 + n]);
+        }
+    }
+    mesh
 }
 
 fn base_name(p: &std::path::Path) -> String {
@@ -375,6 +474,15 @@ struct App {
     stamp_dng: std::cell::RefCell<std::collections::VecDeque<u128>>,
     /// vector chuyển động xem trước đã làm mượt (điểm ảnh ảnh xem trước mỗi khung) cho motion blur giả
     mv_s: (f32, f32),
+    /// thanh khẩu độ (chân dung) đang mở
+    ap_open: bool,
+    /// ảnh xem trước thu nhỏ + làm mờ cho phông của chế độ chân dung
+    tex_blur: Option<egui::TextureHandle>,
+    /// khuôn mặt lúc bấm chụp (theo thứ tự chụp) để làm mờ phông sau khi JPEG về
+    portrait_jobs: std::cell::RefCell<std::collections::VecDeque<portrait::Job>>,
+    af_face_t: Instant,
+    face_lost_at: Option<Instant>,
+    af_by_face: bool,
     flash_live: bool,
     flash_seq: Option<FlashSeq>,
     user_torch: bool,
@@ -460,6 +568,12 @@ impl App {
             stamp_jpg: Default::default(),
             stamp_dng: Default::default(),
             mv_s: (0.0, 0.0),
+            ap_open: false,
+            tex_blur: None,
+            portrait_jobs: Default::default(),
+            af_face_t: Instant::now(),
+            face_lost_at: None,
+            af_by_face: false,
             flash_live: false,
             flash_seq: None,
             user_torch: false,
@@ -537,7 +651,7 @@ impl App {
             front: self.front,
             dir: self.dir.clone(),
             video: self.mode == 2 || self.mode == 3,
-            wide: self.s.ratio == 1,
+            wide: self.s.ratio == 1 && !self.s.portrait,
             vres: self.s.vres.clamp(0, 2) as u8,
             vhevc: self.s.vc == 1,
             vbr_kbps: self.s.vbr,
@@ -600,6 +714,26 @@ impl App {
 
     /// Chụp một ảnh: JPEG, hoặc JPEG + RAW (cùng một lần phơi sáng) khi bật RAW và máy cho phép.
     fn photo_shoot(&self) -> Result<(), String> {
+        let r = self.photo_shoot_inner();
+        if r.is_ok() && self.s.portrait && self.mode == 0 {
+            self.push_portrait_job();
+        }
+        r
+    }
+
+    /// Ghi lại khuôn mặt đang thấy + khẩu độ để làm mờ phông khi JPEG về.
+    fn push_portrait_job(&self) {
+        if let Some(c) = &self.cam {
+            let (faces, down) = c.faces_for_capture();
+            let mut q = self.portrait_jobs.borrow_mut();
+            q.push_back(portrait::Job { faces, down, fnum: self.s.pf });
+            while q.len() > 4 {
+                q.pop_front();
+            }
+        }
+    }
+
+    fn photo_shoot_inner(&self) -> Result<(), String> {
         match &self.cam {
             Some(c) => {
                 if self.s.raw && c.raw_ok {
@@ -671,6 +805,7 @@ impl App {
     fn spawn_save(&self, jpegs: Vec<Vec<u8>>, kind: u8) {
         let src = self.meta_src();
         let fixed_stamp = if kind == 0 { self.stamp_jpg.borrow_mut().pop_front() } else { None };
+        let pjob = if kind == 0 { self.portrait_jobs.borrow_mut().pop_front() } else { None };
         let nmeta = match kind {
             1 => 3,
             2 => jpegs.len(),
@@ -700,6 +835,18 @@ impl App {
                     set(m);
                 }
             };
+            let mut jpegs = jpegs;
+            if let Some(j) = &pjob {
+                if j.faces.is_empty() {
+                    prog("Chân dung: không thấy người, lưu ảnh thường", -1);
+                } else if !jpegs.is_empty() {
+                    prog("Chân dung: làm mờ phông…", -1);
+                    match portrait::process_jpeg(&jpegs[0], j) {
+                        Ok(b) => jpegs[0] = b,
+                        Err(e) => prog(&format!("Chân dung lỗi, lưu ảnh gốc: {}", e), -1),
+                    }
+                }
+            }
             let meta = src.map(|s| s.gather(nmeta)).unwrap_or_default();
             let r = match kind {
                 1 => photo::save_hdr(&cfg, &dir, jpegs, rot, &meta, &mut prog),
@@ -715,6 +862,7 @@ impl App {
 
     fn spawn_live(&self, jpeg: Vec<u8>, clip: Option<(Vec<u8>, f32, i64)>) {
         let src = self.meta_src();
+        let pjob = self.portrait_jobs.borrow_mut().pop_front();
         let rot = self.cam.as_ref().map(|c| c.info.sensor_ori).unwrap_or(90);
         let jv = export::Jvm::from_app(&self.droid);
         let cfg = self.cfg.clone();
@@ -734,6 +882,18 @@ impl App {
                     set(m);
                 }
             };
+            let mut jpeg = jpeg;
+            if let Some(j) = &pjob {
+                if j.faces.is_empty() {
+                    prog("Chân dung: không thấy người, lưu ảnh thường", -1);
+                } else {
+                    prog("Chân dung: làm mờ phông…", -1);
+                    match portrait::process_jpeg(&jpeg, j) {
+                        Ok(b) => jpeg = b,
+                        Err(e) => prog(&format!("Chân dung lỗi, lưu ảnh gốc: {}", e), -1),
+                    }
+                }
+            }
             let meta = src.map(|s| s.gather(1)).unwrap_or_default();
             match photo::save_live(&cfg, &dir, jpeg, clip, rot, &meta, &mut prog) {
                 Ok(p) => publish_and_report(jv, &p, "ảnh Live", &set),
@@ -974,6 +1134,42 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // Chân dung: bật phát hiện khuôn mặt ở camera; khoá AF/AE vào người (giữa hai mắt nếu có); mất người >1,2 s thì trả vùng về tự động
+        {
+            let want = self.s.portrait && self.mode <= 1;
+            if let Some(c) = self.cam.as_mut() {
+                c.sh.faces_on.store(want, Ordering::Relaxed);
+                if c.face_mode > 0 && c.ctl.faces != want {
+                    c.ctl.faces = want;
+                    let _ = c.apply();
+                    if !want && self.af_by_face {
+                        c.clear_af();
+                        self.af_by_face = false;
+                    }
+                }
+                if want && c.ctl.faces && !c.tap_focus_active() && self.af_face_t.elapsed() >= Duration::from_millis(250) {
+                    self.af_face_t = Instant::now();
+                    let lost = self.face_lost_at;
+                    match c.best_face_point() {
+                        Some((x, y)) => {
+                            self.face_lost_at = None;
+                            c.set_af_sensor(x, y);
+                            self.af_by_face = true;
+                        }
+                        None => match lost {
+                            None => self.face_lost_at = Some(Instant::now()),
+                            Some(t) if t.elapsed() > Duration::from_millis(1200) => {
+                                if self.af_by_face {
+                                    c.clear_af();
+                                    self.af_by_face = false;
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            }
+        }
         // báo cho luồng camera có cần ước lượng chuyển động (motion blur giả) hay không
         if let Some(c) = &self.cam {
             c.sh.mblur_on.store(self.s.mblur > 0, Ordering::Relaxed);
@@ -1272,6 +1468,9 @@ impl App {
         match r {
             Some(Ok(_)) => {
                 self.live_pend.push(LivePend { jpeg: None, clip: None, t: Instant::now() });
+                if self.s.portrait {
+                    self.push_portrait_job();
+                }
                 let n = self.live_pend.len();
                 let msg = if n > 1 {
                     format!("Đang chụp Live… ({} ảnh đang xử lý)", n)
@@ -1333,7 +1532,7 @@ impl App {
             self.live_shoot();
             return;
         }
-        let hm = self.s.hdr;
+        let hm = if self.s.portrait { 0 } else { self.s.hdr };
         if hm == 2 && !hdr_ok {
             self.set_status("Máy không cho chỉnh phơi sáng nên không chụp HDR được");
         }
@@ -1349,7 +1548,7 @@ impl App {
             }
             return;
         }
-        let bm = self.s.burst;
+        let bm = if self.s.portrait { 0 } else { self.s.burst };
         let burst_ok = self.cam.as_ref().map(|c| c.burst_ok()).unwrap_or(false);
         let flash_on = has_flash && self.s.flash == 2;
         if burst_ok && !flash_on && (bm == 2 || (bm == 1 && luma < 70)) {
@@ -1555,6 +1754,13 @@ impl App {
                     }
                 }
                 if let Some(img) = taken {
+                    if self.s.portrait && self.mode <= 1 {
+                        let small = portrait_blur_small(&img, portrait::strength(self.s.pf));
+                        match &mut self.tex_blur {
+                            Some(t) => t.set(small, egui::TextureOptions::LINEAR),
+                            None => self.tex_blur = Some(ctx.load_texture("camblur", small, egui::TextureOptions::LINEAR)),
+                        }
+                    }
                     match &mut self.tex {
                         Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                         None => self.tex = Some(ctx.load_texture("cam", img, egui::TextureOptions::LINEAR)),
@@ -1673,6 +1879,33 @@ impl eframe::App for App {
                 prev_rect = egui::Rect::from_min_size(egui::pos2(screen.min.x, self.top_y), egui::vec2(screen.width(), h));
                 // Motion blur giả: vẽ lại ảnh xem trước nhiều lần lệch dọc theo chuyển động toàn khung; GPU trộn alpha (lớp i có độ đục
                 // 1/(i+1) nên kết quả là trung bình đều các lần vẽ), CPU không tốn thêm. Biên lấy mẫu kẹp theo mép nên không viền đen.
+                // Chân dung: phông mờ (ảnh nhỏ phóng lên) + người nét (elip mép mềm quanh mỗi khuôn mặt) + khung mặt/mắt/miệng
+                let mut portrait_drawn = false;
+                if self.s.portrait && self.mode <= 1 {
+                    if let (Some(c), Some(tb)) = (&self.cam, &self.tex_blur) {
+                        let faces = c.faces_display();
+                        if !faces.is_empty() {
+                            let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                            bg.image(tb.id(), prev_rect, full, egui::Color32::WHITE);
+                            let bgc = bg.with_clip_rect(prev_rect);
+                            for f in faces.iter() {
+                                bgc.add(egui::Shape::mesh(portrait_mesh(t.id(), prev_rect, f)));
+                            }
+                            let to = |nx: f32, ny: f32| egui::pos2(prev_rect.left() + nx * prev_rect.width(), prev_rect.top() + ny * prev_rect.height());
+                            for f in faces.iter() {
+                                bgc.rect_stroke(egui::Rect::from_two_pos(to(f.rect[0], f.rect[1]), to(f.rect[2], f.rect[3])), 6.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 214, 10)));
+                                if let Some(e) = f.eyes {
+                                    bgc.circle_stroke(to(e[0], e[1]), 5.0, egui::Stroke::new(2.0, egui::Color32::LIGHT_BLUE));
+                                    bgc.circle_stroke(to(e[2], e[3]), 5.0, egui::Stroke::new(2.0, egui::Color32::LIGHT_BLUE));
+                                }
+                                if let Some(m) = f.mouth {
+                                    bgc.circle_stroke(to(m[0], m[1]), 5.0, egui::Stroke::new(2.0, egui::Color32::LIGHT_RED));
+                                }
+                            }
+                            portrait_drawn = true;
+                        }
+                    }
+                }
                 let mut taps = 1usize;
                 let (mut lx, mut ly) = (0.0f32, 0.0f32);
                 if self.s.mblur > 0 {
@@ -1692,6 +1925,9 @@ impl eframe::App for App {
                         ly = ay * m;
                         taps = (((len * m) * scr / 6.0).ceil() as usize + 1).clamp(2, 9);
                     }
+                }
+                if portrait_drawn {
+                    taps = 0;
                 }
                 for i in 0..taps {
                     let f = if taps > 1 { i as f32 / (taps - 1) as f32 - 0.5 } else { 0.0 };
@@ -1716,6 +1952,7 @@ impl eframe::App for App {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
         if let Some(c) = self.cam.as_mut() {
             let maxz = c.info.max_zoom.max(1.0);
+            let maxz = if self.s.portrait && self.mode <= 1 { maxz.min(3.0) } else { maxz };
             if (zd - 1.0).abs() > 0.002 {
                 self.zoom_t = self.zoom_t * zd;
             }
@@ -1822,14 +2059,30 @@ impl eframe::App for App {
                     });
                 });
             });
-            // chế độ Ảnh / Live / Video / TikTok
-            ui.horizontal(|ui| {
+            // chế độ Chân dung / Ảnh / Live / Video / TikTok / Stream
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(8.0);
                 if !busy {
+                    if chip(ui, "CHÂN DUNG", self.s.portrait && self.mode <= 1).clicked() {
+                        self.s.portrait = !self.s.portrait;
+                        if self.s.portrait && self.mode > 1 {
+                            self.mode = 0;
+                            self.s.mode = 0;
+                        }
+                        self.portrait_jobs.borrow_mut().clear();
+                        self.ap_open = false;
+                        s_changed = true;
+                        self.compat = false;
+                        self.reopen();
+                    }
                     for (m, name) in [(0u8, "ẢNH"), (1, "LIVE"), (2, "VIDEO"), (3, "TIKTOK"), (4, "STREAM")] {
                         if chip(ui, name, self.mode == m).clicked() && self.mode != m {
                             self.mode = m;
                             self.s.mode = m as i32;
+                            if m > 1 && self.s.portrait {
+                                self.s.portrait = false;
+                                self.portrait_jobs.borrow_mut().clear();
+                            }
                             s_changed = true;
                             self.compat = false;
                             self.reopen();
@@ -1840,7 +2093,7 @@ impl eframe::App for App {
             // thanh zoom
             let mut zt_set: Option<f32> = None;
             if let Some(c) = self.cam.as_mut() {
-                let maxz = c.info.max_zoom;
+                let maxz = if self.s.portrait && self.mode <= 1 { c.info.max_zoom.min(3.0) } else { c.info.max_zoom };
                 let cur = c.ctl.zoom;
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
@@ -1854,6 +2107,28 @@ impl eframe::App for App {
                         }
                     }
                     ui.label(egui::RichText::new(format!("{:.1}x", cur)).color(egui::Color32::WHITE));
+                    // Chân dung: nút khẩu độ; bấm thì thanh kéo trượt ra (trái f/1.4 mờ nhất, phải f/16 không mờ)
+                    if self.s.portrait && self.mode <= 1 && !busy {
+                        let a = ctx.animate_bool_with_time(egui::Id::new("ap_open_anim"), self.ap_open, 0.25);
+                        if chip(ui, &format!("ƒ/{}", fmt_f(self.s.pf)), self.ap_open).clicked() {
+                            self.ap_open = !self.ap_open;
+                        }
+                        if a > 0.02 {
+                            let mut p = portrait::pos_from_f(self.s.pf);
+                            ui.spacing_mut().slider_width = 170.0 * a;
+                            if a > 0.5 {
+                                ui.label("1.4");
+                            }
+                            let r = ui.add(egui::Slider::new(&mut p, 0.0..=1.0).show_value(false));
+                            if a > 0.5 {
+                                ui.label("16");
+                            }
+                            if r.changed() {
+                                self.s.pf = portrait::f_from_pos(p);
+                                s_changed = true;
+                            }
+                        }
+                    }
                     if overlay && !busy {
                         if chip(ui, if self.more { "▾ Ẩn" } else { "⋯ Tùy chọn" }, self.more).clicked() {
                             self.more = !self.more;

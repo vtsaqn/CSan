@@ -1,6 +1,16 @@
 # Lịch sử cập nhật
 Phiên bản ghi theo ngày cập nhật: `DDMM.YY` (14/11/2026 → `1411.26`).
 
+## 0101.27 — 01/01/2027
+- **Chế độ chân dung** (chip "CHÂN DUNG" ở hàng chế độ; dùng được cùng ẢNH và LIVE):
+  - **Phát hiện người:** đọc khuôn mặt (và mắt, miệng nếu máy hỗ trợ chế độ FULL) từ kết quả từng khung xem trước của camera (`src/cam.rs`: `on_preview_done`, thẻ STATISTICS_FACE_*). Khung mặt vàng, mắt xanh, miệng đỏ hiện trên xem trước. Máy không hỗ trợ/không trả khuôn mặt thì xem trước như thường và ảnh lưu như ảnh thường ("không thấy người").
+  - **Khoá AF/AE vào người:** vùng lấy nét/đo sáng đặt giữa hai mắt (hoặc tâm mặt lớn nhất), cập nhật tối đa 4 lần/giây, bỏ qua dịch nhỏ; mất người >1,2 s thì trả về tự động; chạm lấy nét thủ công được ưu tiên 4 s.
+  - **Xem trước có phông mờ:** ảnh thu nhỏ + làm mờ (texture nhỏ phóng lên) làm phông; người nét là lưới elip mép mềm quanh mỗi khuôn mặt vẽ đè lên, không cần shader riêng. Bỏ qua motion blur giả và HDR/gộp loạt khi đang ở chân dung.
+  - **Zoom tối đa 3x** (chip và pinch). Luồng camera cố định 4:3 (chưa kể tỉ lệ cắt cuối cùng theo cài đặt) để ánh xạ khuôn mặt chính xác.
+  - **Nút khẩu độ** `ƒ/2.0` ở hàng zoom: bấm thì thanh kéo trượt ra (animation), trái f/1.4 (mờ nhất) → phải f/16 (gần như không mờ), thang log, lưu `pf`.
+  - **Sau khi chụp:** ghi lại khuôn mặt lúc bấm; khi JPEG về, làm mờ phông theo khẩu độ (`src/portrait.rs`: mặt nạ elip đầu+vai+thân trên, mờ Gauss ở 1/4 độ phân giải, ghép theo mặt nạ) ở luồng nền rồi mã hoá lại JPEG chất lượng 95, giữ nguyên EXIF. Live Photo: chỉ ảnh tĩnh được làm mờ phông, clip giữ nguyên. RAW (DNG) không bị làm mờ.
+  - Giới hạn: mặt nạ là elip suy ra từ khuôn mặt, không phải tách người thật; tóc xoã, tay giơ ngoài elip, đồ cầm trên tay sẽ bị mờ lẫn phông. Chưa có mô hình tách người.
+
 ## 1312.26 — 13/12/2026
 - **Ảnh Live có hai kiểu** (Cài đặt → "Kiểu ảnh Live"; đổi được ngay, không cần mở lại camera):
   - "1,5 s trước + 1,5 s sau" (mặc định, như trước): ảnh chính nằm giữa clip ~3 s, phải giữ máy thêm ~1,5 s sau khi bấm.
